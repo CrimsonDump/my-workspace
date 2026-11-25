@@ -173,15 +173,34 @@ export class CaptureStore {
 			}
 		})();
 
-		// System prompt text from the leading system message.
+		// System prompt text: prefer the outgoing payload — it is the ground truth
+		// and already has mid-conversation section patches merged in. The stash's
+		// messages[0] keeps the ORIGINAL system message, which goes stale after
+		// /reload or any extension change that patches sections mid-session
+		// (pi appends patches as later system messages instead of rewriting [0]).
 		let systemPromptText = "";
-		const first = messages[0] as Record<string, unknown> | undefined;
-		if (first && first.role === "system") {
-			const contentText = extractText(first.content);
-			const sections = Object.values((first.sections as Record<string, unknown>) ?? {}).filter(
-				(v): v is string => typeof v === "string" && v.length > 0,
-			);
-			systemPromptText = [contentText, ...sections].filter(Boolean).join("\n\n");
+		const payloadRecord = sanitizedPayload as Record<string, unknown>;
+		const payloadMessages = payloadRecord.messages;
+		if (Array.isArray(payloadMessages) && payloadMessages.length > 0) {
+			const m0 = payloadMessages[0] as Record<string, unknown> | undefined;
+			if (m0 && m0.role === "system") {
+				systemPromptText = extractText(m0.content);
+			}
+		}
+		if (!systemPromptText && payloadRecord.system !== undefined) {
+			// Anthropic-style: top-level system (string or content blocks).
+			systemPromptText = extractText(payloadRecord.system);
+		}
+		if (!systemPromptText) {
+			// Fallback: stash's leading system message (content + section values).
+			const first = messages[0] as Record<string, unknown> | undefined;
+			if (first && first.role === "system") {
+				const contentText = extractText(first.content);
+				const sections = Object.values((first.sections as Record<string, unknown>) ?? {}).filter(
+					(v): v is string => typeof v === "string" && v.length > 0,
+				);
+				systemPromptText = [contentText, ...sections].filter(Boolean).join("\n\n");
+			}
 		}
 
 		const active = new Set(info.getActiveTools());
