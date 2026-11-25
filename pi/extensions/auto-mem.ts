@@ -7,8 +7,11 @@
  *   MEMORY.md   活跃记忆，全文注入 system prompt 的 <memory> 段（cap：默认 20 行 / 4KB）
  *   ARCHIVE.md  下沉历史，不注入，append-only
  *
- * Phase 1：桶解析、<memory> 段注入（日期 / 指导 / 正文 / cap 截断 / 接近上限提示）、
- *          promptGuidelines 指针。
+ * Phase 1：桶解析、<memory> 段注入（精简指导 / 正文 / cap 截断 / 接近上限提示；
+ *          不注入日期——防跨天 prefix cache 失效，模型要当天日期自己 `date +%F`）、
+ *          promptGuidelines 指针。桶名公式与 sessions 相同（路径分隔符→-，点号保留）。
+ *          ⚠ 2026-11-25 前旧版曾把点号也转中划线，产生成对 legacy 桶，内容已
+ *          合并回点号桶（两处），旧中划线桶待确认无存活会话后删除。
  * Phase 2：/memory 整理命令（zellij pane 开新会话：改过时 / 合并重复 / 下沉 / 升级提案）、
  *          超限自动 spawn + pending 标记防抖。
  * Phase 3（未做，默认关）：agent_end 背景抽取。
@@ -37,7 +40,11 @@ const PANE_NAME = "memory-review";
  * memory/<bucket> 与 sessions/<bucket> 可以肉眼对上号。
  */
 function bucketFor(cwd: string): string {
-  const b = cwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-");
+  // 与 pi sessions 同公式：去尾部分隔符（/others/ 与 /others 同桶），路径分隔符→-，点号保留
+  const b = cwd
+    .replace(/[/\\]+$/, "")
+    .replace(/^[/\\]/, "")
+    .replace(/[/\\:]/g, "-");
   return `--${b || "root"}--`;
 }
 
@@ -131,36 +138,25 @@ function buildSection(
   const L: string[] = [];
   L.push("# Auto Memory");
   L.push("");
-  L.push(`今天：${localDate()}。你有跨会话的持久记忆，目录：\`${memDir}\`。`);
-  L.push("读写用内置 write / edit 工具（write 会自动创建父目录，不要 mkdir / ls 确认）。");
+  L.push(
+    `跨会话持久记忆，目录 \`${memDir}\`（MEMORY.md 全文注入下方；ARCHIVE.md 同目录存下沉历史，不注入，需要时 grep）。`,
+  );
+  L.push(
+    `读写用 write / edit（write 自动建父目录，不要 mkdir / ls 确认）；要当天日期用 bash \`date +%F\` 查。找更早痕迹：grep \`${sessionsDir}/\` 下会话 jsonl（窄词，别整读）。`,
+  );
   L.push("");
-  L.push("## 什么时候记");
-  L.push('- 用户明确说"记住 / 以后都 / 别再…"：立即记');
-  L.push('- 用户纠正你的做法，或明确认可一个非显然的做法（"对，就这样"）：记');
-  L.push('- 了解到用户的偏好、知识边界（"这块我不熟"）：记');
-  L.push("- 项目里进行中的事、决策及其动机、排期——无法从代码和 git 推导的：记");
-  L.push("- 外部系统的位置和用途（看板、dashboard、群）：记");
-  L.push("");
-  L.push("## 什么不要记（用户明确要求记也先问：哪部分是 surprising 的）");
-  L.push("- 代码结构、约定、架构、文件路径——读代码就有");
-  L.push("- git 历史、谁改了什么——git log 权威");
-  L.push("- 修过的 bug 和解法——修复在代码和 commit message 里");
-  L.push("- AGENTS.md / CLAUDE.md 已写明的事");
-  L.push("- 只在本会话有意义的临时状态");
-  L.push("");
-  L.push("## 条目格式");
-  L.push("- 默认单行：`- **标题** (YYYY-MM-DD): 内容。`；");
-  L.push('  仅"不解释会做错"的规则条目补 `**Why:**` / `**How to apply:**`');
-  L.push(`  （全文上限仅 ${cfg.maxLines} 行，省着用）；review 确认过仍成立的追加 \`确认 YYYY-MM-DD\``);
-  L.push("- 相对日期转绝对日期；写前先查重（更新旧条目优于新增重复）；发现过时就地改或删");
-  L.push("");
-  L.push("## 指令文件边界");
-  L.push("各级 AGENTS.md / AGENTS.override.md / CLAUDE.md / SYSTEM.md 是用户维护的指令文件，默认不要修改。");
-  L.push("想沉淀的东西写到 MEMORY.md。仅当用户在本会话明确要求修改指令文件时才改，改完明说改了什么。");
-  L.push("");
-  L.push("## 想不起来时");
-  L.push("- 上方即全部活跃记忆。历史下沉在同目录 ARCHIVE.md（不进上下文，需要时 grep）。");
-  L.push(`- 最后手段：grep \`${sessionsDir}/\` 下的会话 jsonl（窄词，别整读）。`);
+  L.push(
+    "- **记**：用户明确让记的；被纠正或认可的非显然做法；用户偏好、知识边界；进行中事项的决策、动机、排期（代码和 git 推不出的）；外部系统位置。",
+  );
+  L.push(
+    "- **不记**：读代码 / git log 就有的（结构、历史、修复过程）；AGENTS.md / CLAUDE.md 已写的；只对本会话有意义的临时状态。用户要求记也先问哪部分是 surprising 的。",
+  );
+  L.push(
+    `- **格式**：单行 \`- **标题** (YYYY-MM-DD): 内容。\`；规则条目可补 **Why:** / **How to apply:**；相对日期转绝对；写前查重（更新旧条目优于新增），过时就地改或删；review 确认仍成立的追加 \`确认 <日期>\`；全文 ≤ ${cfg.maxLines} 行，省着用。`,
+  );
+  L.push(
+    "- **指令文件边界**：各级 AGENTS.md / AGENTS.override.md / CLAUDE.md / SYSTEM.md 是用户维护的指令文件，默认不改；想沉淀的写进 MEMORY.md；仅用户明确要求时才改，改完明说改了什么。",
+  );
   L.push("");
   L.push("## MEMORY.md 当前内容");
   L.push("");
