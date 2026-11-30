@@ -1,0 +1,13 @@
+{
+	"enabled": true,
+	"zellijSession": "main",
+	"maxPanesPerTab": 8,
+	"tabNamePrefix": "cc-",
+	"idleTimeoutMinutes": 60,
+	"keepPrefix": "keep-",
+	"skipSources": ["spare"],
+	"skipNamePattern": "",
+	"pollSeconds": 2,
+	"reapIntervalSeconds": 60,
+	"graceSeconds": 3
+}

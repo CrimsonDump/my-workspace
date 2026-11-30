@@ -1,9 +1,10 @@
 # my-workspace
 
-个人工作区配置，一个仓两块内容，`./install.sh` 一键装：
+个人工作区配置，`./install.sh` 一键装：
 
 - **pi/** —— [pi coding agent](https://github.com/earendil-works/pi-coding-agent) 的扩展、技能、搜索工具配置
 - **zellij/** —— zellij 终端复用器配置
+- **cc/** —— Claude Code 侧的工具：[`zcc`](./cc/zcc/)，新开的后台会话自动进 zellij pane（zpi 自动开 pane 的 CC 版）
 
 这不是（只是）pi 插件仓：整个仓同时注册为一个 pi package（见 `package.json`，指向 `pi/extensions`、`pi/vendor/pi-web-search-lite`、`pi/skills`），zellij 部分由 install.sh 安装到 `~/.config/zellij/`。
 
@@ -21,6 +22,7 @@ install.sh 幂等、可重复运行，做的事：
 3. zpi 运行时配置：`~/.pi/agent/zpi/config.json` 不存在时写入模板（`zellijSession=main` 等；已存在不动）。
 4. pi 键位：`~/.pi/agent/keybindings.json` 软链到本仓 `pi/keybindings.json`（已有实体文件不动）。
 5. zellij：已有 `~/.config/zellij/config.kdl` 先备份，再安装本仓版本和 `zellij_se.sh`；若检测到 zellij-claude-status（独立项目，不在本仓）就跑它的 `install.py` 把 Alt q 等注入回来。
+6. zcc：`~/.claude/zcc/config.json` 不存在时写入模板；crontab 加一行每分钟保活 watcher（已有则不动）。详见 [`cc/zcc/README.md`](./cc/zcc/README.md)。
 
 装完一般还差一步：编辑 `~/.pi/agent/pi-web-search-lite/config.json`，填 DeepSeek key（或 `export DEEPSEEK_API_KEY`，环境变量优先于文件）、按机器填 proxy。
 

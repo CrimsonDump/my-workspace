@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# my-workspace 一键安装：pi（extensions / skill-creator / vendor 的 pi-web-search-lite / zpi 运行时配置）+ zellij 配置。
+# my-workspace 一键安装：pi（extensions / skill-creator / vendor 的 pi-web-search-lite / zpi 运行时配置）+ zellij 配置 + CC 的 zcc。
 # 幂等，可重复运行；已存在的配置会先备份。仓库放在哪个路径都行（pi package 按本仓绝对路径注册）。
 set -euo pipefail
 
@@ -98,6 +98,27 @@ say "zellij：config.kdl 已安装，scrollback_editor → $ZD/zellij_se.sh"
 if [ -n "$CS_INJECT" ]; then
     say "zellij：检测到 claude-status，跑它的 install.py 把 Alt q 等注入回来（它会再备份一次）"
     python3 "$HOME/zellij-claude-status/scripts/install.py"
+fi
+
+# ---------- Claude Code：zcc（新后台会话自动开 zellij pane） ----------
+CCFG="$HOME/.claude/zcc/config.json"
+if [ ! -f "$CCFG" ]; then
+    mkdir -p "$(dirname "$CCFG")"
+    cp "$REPO/cc/zcc/config.template.json" "$CCFG"
+    say "zcc：已写入 $CCFG（zellijSession=main，每 tab 8 个，闲置 60 分钟回收）"
+else
+    say "zcc：$CCFG 已存在，未动"
+fi
+if command -v crontab >/dev/null 2>&1; then
+    ZLINE="* * * * * /usr/bin/python3 -I $REPO/cc/zcc/zcc.py watch >> $HOME/.claude/zcc/cron.log 2>&1"
+    if crontab -l 2>/dev/null | grep -qF "$REPO/cc/zcc/zcc.py watch"; then
+        say "zcc：crontab 已有 watcher 行，未动"
+    else
+        { crontab -l 2>/dev/null || true; echo "$ZLINE"; } | crontab -
+        say "zcc：crontab 已加 watcher 行（每分钟保活，单例；一分钟内开始工作）"
+    fi
+else
+    warn "zcc：没有 crontab；手动常驻：python3 $REPO/cc/zcc/zcc.py watch"
 fi
 
 say "完成。pi 侧改动 /reload 即生效；zellij 侧配置热载，但 load_plugins 的改动要重启 zellij 会话才生效"

@@ -1,0 +1,70 @@
+# zcc — 新开的 Claude Code 后台会话自动进 zellij pane
+
+zpi「新会话自动开 pane、每 tab 上限 8、满了往后开新 tab」在 Claude Code 侧的对应物。
+CC 没有 pi 那样的扩展钩子能接管「开会话」这一步，所以做成一个常驻 watcher：盯 `~/.claude/jobs/`，
+一出现新的后台会话（`claude --bg …`、各种脚本 / 别的会话起的），就在 zellij 会话里开一个 pane 跑 `claude attach <job>`。
+
+## 行为
+
+| 情况 | 做法 |
+|---|---|
+| 新后台会话 | 在 `zellijSession`（默认 `main`）里开 pane 跑 `claude attach <job>`，pane 用 close-on-exit |
+| 往哪个 tab | 按位置找第一个「平铺终端 pane 数 < `maxPanesPerTab`」的 tab（所有终端 pane 都算，不只 zcc 开的）；都满了开新 tab `cc-N` |
+| 有全屏 pane 的 tab | 当作已满、不往里塞：往 tab 里加 pane 会取消它的全屏 |
+| 焦点 | 不抢：`run --tab-id` 和 `new-tab --no-focus` 都不动任何客户端的焦点 |
+| 用户在 agents view 里自己新建的会话 | 跳过（roster 里 `dispatch.source` 为 `spare`，用户正看着它） |
+| 已经有 pane 在显示它 | 跳过：有 `claude attach <它>` 的 pane，或 pane 标题（去掉开头状态字形）就是它的名字（agents view 正看着它） |
+| 会话停了 / 结束了 | `claude attach` 自己退出，pane 随之关掉 |
+| 闲置回收 | 只回收 zcc 开的 pane：会话状态 idle 且没有客户端正看着这个 pane，连续超过 `idleTimeoutMinutes`（默认 60）就关 pane。名字以 `keepPrefix`（`keep-`）开头的不回收 |
+
+- 关 pane 只是断开查看端，**会话本身不动**：之后 Claude Code 自己的 supervisor 会把没人 attach 的闲置会话停掉（约 1 小时），对话保留，`claude attach <id>` 随时接回。
+  反过来也要知道：attach 着的会话不会被 supervisor 停，这正是要回收 pane 的原因。
+- 标题：pane 命令先发一个 `✳ <会话名>` 的终端标题再 exec `claude attach`，并把 zellij 钉在命令 pane 上的命令行标题清掉——
+  这样 zellij-claude-status（独立项目，不在本仓）一类按标题认会话的插件能直接认出来（Claude 只在状态变化时才设标题，attach 到已经 idle 的会话不会马上有）。
+- 不管手动开的 pane，不管别的 zellij 会话，不会新建 zellij 会话（目标会话没在跑就跳过并记日志）。
+
+## 命令
+
+```bash
+python3 cc/zcc/zcc.py status          # watcher 在不在跑、配置、zcc 开着的 pane 及各自闲置多久
+python3 cc/zcc/zcc.py open <id|名字>   # 立刻给某个会话开 pane（--force 跳过来源 / 名字 / 已显示的检查）
+python3 cc/zcc/zcc.py reap            # 立刻跑一轮闲置回收
+python3 cc/zcc/zcc.py watch           # watcher 本体（单例，cron 保活，一般不手动跑）
+```
+
+## 安装与运行
+
+`install.sh` 做两件事：`~/.claude/zcc/config.json` 不存在时从 `config.template.json` 写入；crontab 加一行每分钟拉起 watcher：
+
+```cron
+* * * * * /usr/bin/python3 -I <本仓>/cc/zcc/zcc.py watch >> ~/.claude/zcc/cron.log 2>&1
+```
+
+- watcher 用 `~/.claude/zcc/watch.lock` 的 flock 做单例，cron 每分钟那次发现锁被占就直接退出；机器重启后一分钟内自动起来。
+- **改 `zcc.py` 即上线**：watcher 每轮检查自身文件的 mtime，变了就退出、由 cron 拉起新版本（最多一分钟）。
+- 停用：配置里 `"enabled": false`（watcher 照跑但什么都不做），或删掉 crontab 那行再 `kill $(cat ~/.claude/zcc/watch.lock)`。
+- 运行时状态都在仓外：`~/.claude/zcc/`（`config.json`、`registry.json` = zcc 开过的 pane、`zcc.log`、`cron.log`、`watch.lock`）。
+  `ZCC_HOME=<目录>` 可以换一套状态目录（测试用）。
+
+## 配置 `~/.claude/zcc/config.json`
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `enabled` | `true` | 总开关 |
+| `zellijSession` | `main` | 往哪个 zellij 会话开 pane |
+| `maxPanesPerTab` | 8 | 每个 tab 平铺终端 pane 上限 |
+| `tabNamePrefix` | `cc-` | 新 tab 名 = 前缀 + 序号 |
+| `idleTimeoutMinutes` | 60 | 闲置多久关 pane；0 = 不回收 |
+| `keepPrefix` | `keep-` | 会话名以它开头的不回收 |
+| `skipSources` | `["spare"]` | roster `dispatch.source` 在列表里的不开（`spare` = agents view 里新建；命令行 `claude --bg` 是 `shell`） |
+| `skipNamePattern` | `""` | 会话名匹配这个正则的不开（例如不想看的定时任务） |
+| `pollSeconds` / `reapIntervalSeconds` / `graceSeconds` | 2 / 60 / 3 | 扫描间隔 / 回收间隔 / 新会话出现后先等几秒再判断「是否已显示」 |
+
+## 依据（zellij 0.45.1、Claude Code 2.1.332 上实测）
+
+- pane 里的命令拿的是 zellij **server** 的环境，不继承调用方；`run --tab-id` 往任意 tab、`new-tab --no-focus` 都不动客户端焦点，不带 `--no-focus` 的 `new-tab` 会把客户端切过去。
+- 命令 pane 的标题钉成命令行，`rename-pane ""` 后才显示程序自己设的终端标题。
+- zellij CLI 退出码和打印的 pane id 不可靠，所以每次变更后都用 `list-panes` 复核。
+- 往有全屏 pane 的 tab 加 pane 会取消全屏；`toggle-fullscreen -p` 能恢复但会经过两次重排。
+- 新后台会话在 `~/.claude/jobs/<短 id>/` 建目录；`~/.claude/daemon/roster.json` 的 `workers.<短 id>.dispatch.source` 区分来源；
+  `~/.claude/sessions/<pid>.json` 有 `jobId`、`status`（busy / shell / idle …）和 `statusUpdatedAt`。这些是 CC 的内部文件，升级后格式可能变，失效时看 `zcc.log`。

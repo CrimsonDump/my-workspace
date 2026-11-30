@@ -1,0 +1,652 @@
+#!/usr/bin/env python3
+"""zcc — give every new Claude Code background session its own zellij pane.
+
+Claude Code counterpart of zpi's auto-pane behaviour (pi/extensions/zpi):
+
+  * A singleton watcher (`zcc.py watch`, kept alive by a once-a-minute cron
+    line; a flock makes extra copies exit at once) polls ~/.claude/jobs/ for
+    new background jobs and opens a pane running `claude attach <job>` in the
+    configured zellij session.
+  * Tab packing: the first tab (by position) holding fewer than
+    maxPanesPerTab tiled terminal panes gets the pane; when every tab is full
+    a new tab is created.  All terminal panes count, not only ours.  A tab
+    with a fullscreen pane counts as full.
+  * Skipped: jobs created from an interactive agents view (roster
+    dispatch.source "spare" — the user is already looking at it), and jobs
+    some pane already shows (a `claude attach` client or a pane whose title
+    carries the session name).
+  * Idle reaping: only panes zcc opened are reaped, after idleTimeoutMinutes
+    without activity (session status not idle, or a client viewing the pane).
+    Names starting with keepPrefix are exempt.  Closing the pane only
+    detaches the viewer; the session itself is left to Claude Code (its own
+    supervisor stops unattached idle sessions; `claude attach` brings them
+    back).
+
+zellij 0.45.1 facts this relies on (verified on this machine):
+  * Pane commands get the zellij *server's* environment, not the caller's.
+  * `run --tab-id` into any tab and `new-tab --no-focus` leave every
+    client's focus alone; a plain `new-tab` switches clients to the new tab.
+  * Adding a pane to a tab cancels that tab's fullscreen pane.
+  * A command pane's title is pinned to its command line; renaming it to ""
+    lets the program's own terminal title (Claude's "<glyph> <name>") show,
+    which is what zellij-claude-status keys on.
+  * CLI exit codes and printed pane ids are unreliable -> every mutation is
+    re-verified with `list-panes`.
+  * When the attached session stops, `claude attach` exits and the
+    close-on-exit pane disappears with it.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from collections import Counter
+from datetime import datetime
+from pathlib import Path
+
+HOME = Path.home()
+CLAUDE_DIR = HOME / ".claude"
+JOBS_DIR = CLAUDE_DIR / "jobs"
+ROSTER_PATH = CLAUDE_DIR / "daemon" / "roster.json"
+SESSIONS_DIR = CLAUDE_DIR / "sessions"
+
+STATE_DIR = Path(os.environ.get("ZCC_HOME") or CLAUDE_DIR / "zcc")
+CONFIG_PATH = STATE_DIR / "config.json"
+REGISTRY_PATH = STATE_DIR / "registry.json"
+LOG_PATH = STATE_DIR / "zcc.log"
+LOCK_PATH = STATE_DIR / "watch.lock"
+
+DEFAULT_CONFIG = {
+    "enabled": True,
+    "zellijSession": "main",
+    "maxPanesPerTab": 8,
+    "tabNamePrefix": "cc-",
+    "idleTimeoutMinutes": 60,  # 0 = never reap
+    "keepPrefix": "keep-",
+    "skipSources": ["spare"],  # roster dispatch.source values to leave alone
+    "skipNamePattern": "",  # regex on the job name; matching jobs get no pane
+    "pollSeconds": 2,
+    "reapIntervalSeconds": 60,
+    "graceSeconds": 3,  # let viewers/agents views settle before deduping
+}
+
+# Variables a Claude Code process exports to its children; a `claude attach`
+# that inherits them would act as a child session.  Only matters when the
+# zellij server itself was started from inside a Claude session.
+STRIP_ENV = [
+    "CLAUDECODE",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_AGENT",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CLAUDE_CODE_SESSION_ATTENDED",
+    "CLAUDE_JOB_DIR",
+    "CLAUDE_PID",
+]
+
+GIVE_UP_SECONDS = 90  # a job with no live worker by then is not waited for
+
+
+# ---------------------------------------------------------------------------
+# small helpers
+# ---------------------------------------------------------------------------
+
+
+def log(msg: str) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        if LOG_PATH.exists() and LOG_PATH.stat().st_size > 1_000_000:
+            LOG_PATH.replace(LOG_PATH.with_suffix(".log.1"))
+        with LOG_PATH.open("a") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
+    except OSError:
+        pass
+
+
+def read_json(path: Path):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def write_json_atomic(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1))
+    tmp.replace(path)
+
+
+def load_config() -> dict:
+    raw = read_json(CONFIG_PATH)
+    cfg = dict(DEFAULT_CONFIG)
+    if isinstance(raw, dict):
+        cfg.update(raw)
+    return cfg
+
+
+def which(name: str) -> str:
+    """Resolve a binary even under cron's minimal PATH."""
+    path = os.environ.get("PATH", "") + os.pathsep + str(HOME / ".local" / "bin")
+    found = shutil.which(name, path=path)
+    if not found:
+        raise RuntimeError(f"{name} not found on PATH or in ~/.local/bin")
+    return found
+
+
+def pid_alive(pid) -> bool:
+    try:
+        return Path(f"/proc/{int(pid)}").exists()
+    except (TypeError, ValueError):
+        return False
+
+
+def created_at(st: dict | None) -> float:
+    """Job creation time (epoch s) from state.json's ISO createdAt; 0 if unknown."""
+    raw = (st or {}).get("createdAt") or ""
+    try:
+        return datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def fmt_age(seconds: float) -> str:
+    s = max(0, int(seconds))
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        return f"{s // 60}m"
+    return f"{s // 3600}h{s % 3600 // 60}m"
+
+
+# ---------------------------------------------------------------------------
+# zellij
+# ---------------------------------------------------------------------------
+
+
+def zj(args: list[str], timeout: float = 10) -> subprocess.CompletedProcess:
+    env = dict(os.environ)
+    # cron and Claude background sessions lack it; zellij then looks for its
+    # sockets under /tmp and reports "There is no active session!".
+    env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    for k in ("ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID"):
+        env.pop(k, None)
+    return subprocess.run(
+        [which("zellij"), *args], capture_output=True, text=True, timeout=timeout, env=env
+    )
+
+
+def session_alive(zs: str) -> bool:
+    r = zj(["list-sessions", "--no-formatting"])
+    for line in r.stdout.splitlines():
+        parts = line.split()
+        if parts and parts[0] == zs and "EXITED" not in line:
+            return True
+    return False
+
+
+def list_panes(zs: str) -> list[dict]:
+    r = zj(["-s", zs, "action", "list-panes", "-a", "-j"])
+    try:
+        panes = json.loads(r.stdout or "[]")
+    except ValueError:
+        return []
+    return [p for p in panes if isinstance(p, dict)]
+
+
+def terminal_panes(panes: list[dict]) -> list[dict]:
+    return [p for p in panes if not p.get("is_plugin")]
+
+
+def pane_ref(p: dict) -> str:
+    return f"terminal_{p['id']}"
+
+
+def list_tabs(zs: str) -> list[tuple[int, int, str]]:
+    """[(tab_id, position, name)] sorted by position."""
+    r = zj(["-s", zs, "action", "list-tabs"])
+    tabs = []
+    for line in r.stdout.splitlines():
+        m = re.match(r"^(\d+)\s{2,}(\d+)\s{2,}(.*)$", line)
+        if m:
+            tabs.append((int(m.group(1)), int(m.group(2)), m.group(3).strip()))
+    return sorted(tabs, key=lambda t: t[1])
+
+
+def viewed_panes(zs: str) -> set[str]:
+    """Pane ids some attached client is currently looking at."""
+    r = zj(["-s", zs, "action", "list-clients"])
+    out = set()
+    for line in r.stdout.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) >= 2 and parts[1].startswith("terminal_"):
+            out.add(parts[1])
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Claude Code state
+# ---------------------------------------------------------------------------
+
+
+def job_state(short: str) -> dict | None:
+    st = read_json(JOBS_DIR / short / "state.json")
+    return st if isinstance(st, dict) else None
+
+
+def roster_workers() -> dict:
+    r = read_json(ROSTER_PATH)
+    w = r.get("workers") if isinstance(r, dict) else None
+    return w if isinstance(w, dict) else {}
+
+
+def sessions_by_job() -> dict[str, dict]:
+    """jobId -> registry record of the live process running that job."""
+    out: dict[str, dict] = {}
+    for f in SESSIONS_DIR.glob("*.json"):
+        d = read_json(f)
+        if not isinstance(d, dict) or not d.get("jobId") or d.get("parkedJobId"):
+            continue
+        if d.get("kind") != "bg" or not pid_alive(d.get("pid")):
+            continue
+        prev = out.get(d["jobId"])
+        if prev is None or d.get("startedAt", 0) > prev.get("startedAt", 0):
+            out[d["jobId"]] = d
+    return out
+
+
+_GLYPH = re.compile(r"^[^\w\s]+\s+")
+
+
+def title_name(title: str) -> str:
+    """'✋ my session' / '✳ my session' -> 'my session'."""
+    return _GLYPH.sub("", title or "").strip()
+
+
+def displaying_pane(panes: list[dict], short: str, names: set[str]) -> dict | None:
+    """A terminal pane already showing this job, if any."""
+    for p in terminal_panes(panes):
+        for cmd in (p.get("pane_command") or "", p.get("terminal_command") or ""):
+            toks = cmd.split()
+            if "attach" in toks:
+                # last occurrence: zcc's own command carries the name earlier
+                last = len(toks) - 1 - toks[::-1].index("attach")
+                target = " ".join(toks[last + 1 :])
+                if target and (target == short or target in names or target.startswith(short)):
+                    return p
+        if title_name(p.get("title", "")) in names:
+            return p
+    return None
+
+
+# ---------------------------------------------------------------------------
+# registry (panes zcc opened)
+# ---------------------------------------------------------------------------
+
+
+def load_registry() -> list[dict]:
+    r = read_json(REGISTRY_PATH)
+    return r if isinstance(r, list) else []
+
+
+def save_registry(entries: list[dict]) -> None:
+    week_ago = time.time() - 7 * 86400
+    keep = [e for e in entries if not e.get("closedAt") or e["closedAt"] > week_ago]
+    write_json_atomic(REGISTRY_PATH, keep)
+
+
+# ---------------------------------------------------------------------------
+# opening a pane
+# ---------------------------------------------------------------------------
+
+
+def attach_cmd(short: str, name: str) -> list[str]:
+    """`claude attach <short>`, preceded by an OSC title "✳ <name>".
+
+    Claude only sets the terminal title when its state changes, so a viewer
+    attached to an already-idle session would otherwise keep zellij's
+    command-line title and zellij-claude-status could not match it.  The
+    "<glyph> <name>" shape is exactly what Claude itself emits.
+    """
+    env_cmd = ["/usr/bin/env"]
+    for k in STRIP_ENV:
+        env_cmd += ["-u", k]
+    title = 'printf "\\033]0;%s\\007" "$1"; shift; exec "$@"'
+    return ["/bin/sh", "-c", title, "zcc", f"✳ {name}", *env_cmd, which("claude"), "attach", short]
+
+
+def _find_new_pane(zs: str, tab_id: int, short: str, claimed: str, known: set[str]) -> dict | None:
+    for _ in range(12):
+        time.sleep(0.3)
+        for p in terminal_panes(list_panes(zs)):
+            ref = pane_ref(p)
+            if ref in known or p.get("tab_id") != tab_id:
+                continue
+            if ref == claimed or f"attach {short}" in (p.get("terminal_command") or ""):
+                return p
+    return None
+
+
+def open_pane(cfg: dict, short: str, st: dict) -> dict:
+    """Open `claude attach <short>` in the zellij session; returns the registry entry."""
+    zs = cfg["zellijSession"]
+    if not session_alive(zs):
+        raise RuntimeError(f'zellij session "{zs}" is not running')
+    cwd = st.get("cwd") or str(HOME)
+    if not os.path.isdir(cwd):
+        cwd = str(HOME)
+    live = sessions_by_job().get(short) or {}
+    cmd = attach_cmd(short, live.get("name") or st.get("name") or short)
+
+    panes = list_panes(zs)
+    known = {pane_ref(p) for p in terminal_panes(panes)}
+    tiled = [p for p in terminal_panes(panes) if not p.get("is_floating") and not p.get("is_suppressed")]
+    counts = Counter(p.get("tab_id") for p in tiled)
+    # Adding a pane to a tab cancels its fullscreen pane (zellij 0.45.1);
+    # treat such tabs as full rather than disturb a view the user maximized.
+    fullscreen_tabs = {p.get("tab_id") for p in tiled if p.get("is_fullscreen")}
+    tabs = list_tabs(zs)
+    target = next(
+        (t for t in tabs if t[0] not in fullscreen_tabs and counts[t[0]] < int(cfg["maxPanesPerTab"])),
+        None,
+    )
+
+    pane = None
+    tab_id = -1
+    if target is not None:
+        tab_id = target[0]
+        r = zj(["-s", zs, "run", "--tab-id", str(tab_id), "-c", "--cwd", cwd, "--", *cmd])
+        pane = _find_new_pane(zs, tab_id, short, r.stdout.strip(), known)
+        if pane is None:
+            log(f"{short}: run into tab {tab_id} did not produce a pane ({r.stderr.strip() or 'no stderr'}); trying a new tab")
+    if pane is None:
+        # tab names may carry a status-plugin suffix ("cc-2 ✋1"): compare the first word
+        taken = {t[2].split(" ")[0] for t in tabs}
+        n = len(tabs) + 1
+        while f"{cfg['tabNamePrefix']}{n}" in taken:
+            n += 1
+        name = f"{cfg['tabNamePrefix']}{n}"
+        r = zj(
+            ["-s", zs, "action", "new-tab", "--no-focus", "--name", name,
+             "--close-on-exit", "--cwd", cwd, "--", *cmd]
+        )
+        try:
+            tab_id = int(r.stdout.strip())
+        except ValueError:
+            raise RuntimeError(f"new-tab failed: {r.stderr.strip() or r.stdout.strip() or 'no output'}")
+        pane = _find_new_pane(zs, tab_id, short, "", known)
+    if pane is None:
+        raise RuntimeError("pane did not appear")
+
+    ref = pane_ref(pane)
+    # Unpin the command-line title so Claude's own title (and the status
+    # plugin's emoji) shows through.
+    zj(["-s", zs, "action", "rename-pane", "-p", ref, ""])
+    now = time.time()
+    return {
+        "job": short,
+        "sessionId": st.get("sessionId"),
+        "name": st.get("name") or short,
+        "cwd": cwd,
+        "zellijSession": zs,
+        "paneId": ref,
+        "tabId": tab_id,
+        "openedAt": now,
+        "lastActive": now,
+    }
+
+
+def consider(cfg: dict, short: str, first_seen: float, force: bool = False) -> str:
+    """Decide about one job. Returns 'wait' to retry later, else a final verdict."""
+    now = time.time()
+    st = job_state(short)
+    if st is None:
+        return "wait" if now - first_seen < GIVE_UP_SECONDS else "skip: no state.json"
+    if not force and now - first_seen < float(cfg["graceSeconds"]):
+        return "wait"
+    worker = roster_workers().get(short)
+    if worker is None or not pid_alive(worker.get("pid")):
+        return "wait" if now - first_seen < GIVE_UP_SECONDS else "skip: no live worker"
+    name = st.get("name") or short
+    if not force:
+        source = (worker.get("dispatch") or {}).get("source")
+        if source in (cfg.get("skipSources") or []):
+            return f"skip: source={source}"
+        pat = cfg.get("skipNamePattern") or ""
+        if pat and re.search(pat, name):
+            return "skip: name matches skipNamePattern"
+    if any(e.get("job") == short and not e.get("closedAt") for e in load_registry()):
+        return "skip: already has a zcc pane"
+    zs = cfg["zellijSession"]
+    if not force:
+        names = {name, short}
+        live = sessions_by_job().get(short)
+        if live and live.get("name"):
+            names.add(live["name"])
+        p = displaying_pane(list_panes(zs), short, names)
+        if p is not None:
+            return f"skip: already shown in {pane_ref(p)}"
+    entry = open_pane(cfg, short, st)
+    entries = load_registry()
+    entries.append(entry)
+    save_registry(entries)
+    return f"opened {entry['paneId']} in tab {entry['tabId']} of {zs} ({name})"
+
+
+# ---------------------------------------------------------------------------
+# reaping
+# ---------------------------------------------------------------------------
+
+
+def reap(cfg: dict) -> list[str]:
+    entries = load_registry()
+    active = [e for e in entries if not e.get("closedAt")]
+    if not active:
+        return []
+    actions: list[str] = []
+    now = time.time()
+    timeout = float(cfg.get("idleTimeoutMinutes") or 0) * 60
+    keep = cfg.get("keepPrefix") or ""
+    sess = sessions_by_job()
+    by_zs: dict[str, list[dict]] = {}
+    for e in active:
+        by_zs.setdefault(e.get("zellijSession") or cfg["zellijSession"], []).append(e)
+
+    for zs, group in by_zs.items():
+        if not session_alive(zs):
+            continue  # nothing to reconcile against; panes come back with the session
+        live = {pane_ref(p): p for p in terminal_panes(list_panes(zs))}
+        viewed = viewed_panes(zs)
+        for e in group:
+            p = live.get(e["paneId"])
+            if p is None or f"attach {e['job']}" not in (p.get("terminal_command") or ""):
+                e["closedAt"] = now
+                e["closedReason"] = "pane gone (session ended or pane closed)"
+                actions.append(f"{e['job']} ({e['name']}): pane gone")
+                continue
+            act = float(e.get("lastActive") or e.get("openedAt") or now)
+            s = sess.get(e["job"])
+            if s is not None:
+                if s.get("name"):
+                    e["name"] = s["name"]
+                if s.get("status") != "idle":
+                    act = now
+                else:
+                    act = max(act, float(s.get("statusUpdatedAt") or 0) / 1000)
+            if e["paneId"] in viewed:
+                act = now
+            e["lastActive"] = act
+            if timeout <= 0 or (keep and e["name"].startswith(keep)):
+                continue
+            if now - act > timeout:
+                zj(["-s", zs, "action", "close-pane", "-p", e["paneId"]])
+                still = any(pane_ref(q) == e["paneId"] for q in terminal_panes(list_panes(zs)))
+                if still:
+                    actions.append(f"{e['job']} ({e['name']}): close-pane failed, pane still there")
+                    continue
+                e["closedAt"] = now
+                e["closedReason"] = f"idle > {cfg['idleTimeoutMinutes']}m"
+                actions.append(f"{e['job']} ({e['name']}): closed after {fmt_age(now - act)} idle")
+    save_registry(entries)
+    return actions
+
+
+# ---------------------------------------------------------------------------
+# commands
+# ---------------------------------------------------------------------------
+
+
+def cmd_watch(_args) -> int:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    lock = LOCK_PATH.open("a+")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return 0  # another watcher owns it
+    lock.seek(0)
+    lock.truncate()
+    lock.write(str(os.getpid()))
+    lock.flush()
+
+    code = Path(__file__).resolve()
+    code_mtime = code.stat().st_mtime
+    now = time.time()
+    pending: dict[str, float] = {}
+    seen: set[str] = set()
+    for d in (JOBS_DIR.iterdir() if JOBS_DIR.is_dir() else []):
+        seen.add(d.name)
+        # A job born just before a (re)start still deserves its pane.  Not the
+        # dir's ctime: live jobs rewrite state.json, which bumps it.
+        if now - created_at(job_state(d.name)) < 120:
+            pending[d.name] = now
+    log(f"watch: started pid={os.getpid()} session={load_config()['zellijSession']} known_jobs={len(seen)} pending={sorted(pending)}")
+
+    last_reap = 0.0
+    while True:
+        try:
+            if code.stat().st_mtime != code_mtime:
+                log("watch: code changed on disk, exiting so cron restarts the new version")
+                return 0
+            cfg = load_config()
+            current = {d.name for d in JOBS_DIR.iterdir()} if JOBS_DIR.is_dir() else set()
+            for short in current - seen:
+                pending.setdefault(short, time.time())
+            seen = current
+            if not cfg.get("enabled", True):
+                pending.clear()
+            for short, t0 in list(pending.items()):
+                try:
+                    verdict = consider(cfg, short, t0)
+                except Exception as exc:
+                    # transient zellij trouble: retry until the give-up window
+                    # closes (a half-opened pane is caught by the dedup check)
+                    verdict = f"error: {exc!r}"
+                    if time.time() - t0 < GIVE_UP_SECONDS:
+                        log(f"{short}: {verdict}; will retry")
+                        continue
+                if verdict != "wait":
+                    pending.pop(short, None)
+                    log(f"{short}: {verdict}")
+            if cfg.get("enabled", True) and time.time() - last_reap >= float(cfg["reapIntervalSeconds"]):
+                last_reap = time.time()
+                for a in reap(cfg):
+                    log(f"reap: {a}")
+            time.sleep(max(0.5, float(cfg["pollSeconds"])))
+        except KeyboardInterrupt:
+            return 0
+        except Exception as exc:
+            log(f"watch: loop error: {exc!r}")
+            time.sleep(5)
+
+
+def resolve_job(ref: str) -> str | None:
+    if (JOBS_DIR / ref).is_dir():
+        return ref
+    hits = []
+    for d in JOBS_DIR.iterdir():
+        st = job_state(d.name) or {}
+        if d.name.startswith(ref) or st.get("name") == ref or st.get("sessionId", "").startswith(ref):
+            hits.append(d.name)
+    return hits[0] if len(hits) == 1 else None
+
+
+def cmd_open(args) -> int:
+    short = resolve_job(args.job)
+    if short is None:
+        print(f"no unique job matches {args.job!r}", file=sys.stderr)
+        return 1
+    verdict = consider(load_config(), short, 0.0, force=args.force)
+    log(f"{short}: {verdict} (manual)")
+    print(verdict)
+    return 0 if verdict.startswith(("opened", "skip")) else 1
+
+
+def cmd_reap(_args) -> int:
+    actions = reap(load_config())
+    for a in actions:
+        log(f"reap: {a} (manual)")
+        print(a)
+    if not actions:
+        print("nothing to reap")
+    return 0
+
+
+def cmd_status(_args) -> int:
+    cfg = load_config()
+    try:
+        lock = LOCK_PATH.open("a")
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        watcher = "NOT running"
+        fcntl.flock(lock, fcntl.LOCK_UN)
+    except BlockingIOError:
+        watcher = f"running (pid {LOCK_PATH.read_text().strip() or '?'})"
+    except OSError:
+        watcher = "unknown"
+    print(f"watcher: {watcher}; enabled={cfg.get('enabled', True)}")
+    print(
+        f"zellij session: {cfg['zellijSession']}; max {cfg['maxPanesPerTab']} panes/tab; "
+        f"idle reap {cfg['idleTimeoutMinutes']}m (keep prefix {cfg['keepPrefix']!r}); config {CONFIG_PATH}"
+    )
+    active = [e for e in load_registry() if not e.get("closedAt")]
+    sess = sessions_by_job()
+    now = time.time()
+    if not active:
+        print("no open zcc panes")
+    for e in active:
+        s = sess.get(e["job"]) or {}
+        status = s.get("status", "?")
+        idle_since = e.get("lastActive") or e.get("openedAt") or now
+        if status == "idle":
+            idle_since = max(idle_since, float(s.get("statusUpdatedAt") or 0) / 1000)
+            idle = f"idle {fmt_age(now - idle_since)}"
+        else:
+            idle = status
+        print(f"  {e['paneId']:<13} tab {e['tabId']:<3} {e['job']}  {idle:<10} {s.get('name') or e['name']}")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="zcc", description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("watch", help="run the watcher (singleton; cron keeps it alive)").set_defaults(fn=cmd_watch)
+    p = sub.add_parser("open", help="open a pane for a job now (id, id prefix or name)")
+    p.add_argument("job")
+    p.add_argument("--force", action="store_true", help="skip the source/name/already-shown checks")
+    p.set_defaults(fn=cmd_open)
+    sub.add_parser("reap", help="run one idle-reap pass now").set_defaults(fn=cmd_reap)
+    sub.add_parser("status", help="watcher state and open zcc panes").set_defaults(fn=cmd_status)
+    args = ap.parse_args()
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
