@@ -20,7 +20,7 @@ install.sh 幂等、可重复运行，做的事：
 1. `pi install <本仓绝对路径>` —— extensions + skill-creator + vendor 的 pi-web-search-lite 注册为本地 package。本地 package 从仓库路径直接加载、不拷贝，改完代码 `/reload` 即生效。
 2. pi-web-search-lite（已 vendor 进本仓，见下）：若有旧的 `npm:pi-web-search-lite` 安装则自动移除（避免重复注册工具）；`npm install` 装 undici；写入 / 对齐配置。
 3. zpi 运行时配置：`~/.pi/agent/zpi/config.json` 不存在时写入模板（`zellijSession=main` 等；已存在不动）。
-4. pi 键位：`~/.pi/agent/keybindings.json` 软链到本仓 `pi/keybindings.json`（已有实体文件不动）。
+4. pi 键位与全局指令：`~/.pi/agent/keybindings.json`、`~/.pi/agent/AGENTS.md` 分别软链到本仓 `pi/keybindings.json`、`pi/AGENTS.md`（已有实体文件不动）。`pi/AGENTS.md` 随本仓公开，只放通用的行为规则；和机器、组织相关的规则写在它第一行指向的 `~/.claude/CLAUDE.md`（不入仓）。
 5. zellij：已有 `~/.config/zellij/config.kdl` 先备份，再安装本仓版本和 `zellij_se.sh`；若检测到 zellij-claude-status（独立项目，不在本仓）就跑它的 `install.py` 把 Alt q 等注入回来。
 6. zcc：`~/.claude/zcc/config.json` 不存在时写入模板；crontab 加一行每分钟保活 watcher（已有则不动）。详见 [`cc/zcc/README.md`](./cc/zcc/README.md)。
 
@@ -33,6 +33,7 @@ install.sh 幂等、可重复运行，做的事：
 | 扩展 | 一句话 |
 |---|---|
 | [`auto-mem.ts`](./pi/extensions/auto-mem.ts) | 跨会话持久记忆：按项目 cwd 分桶的 MEMORY.md 注入 system prompt，`/memory` 开整理会话 |
+| [`compact-guard.ts`](./pi/extensions/compact-guard.ts) | 上下文压缩后重锚：把被压掉的用户原话补回上下文，要求动手前重读本会话改过的文档、冲突以文件 / 原话为准 |
 | [`expand-tool-output.ts`](./pi/extensions/expand-tool-output.ts) | TUI 里把截断的工具输出原地展开到全量 |
 | [`zpi/`](./pi/extensions/zpi/) | 把子 pi 会话编排进专属 zellij 会话：`zpi_open` / `zpi_send` / `zpi_list` / `zpi_close`，idle 自动回收，会话文件保留可恢复 |
 | [`what-model-sees/`](./pi/extensions/what-model-sees/) | `/seen`：站在模型视角查看发出去的一切——system prompt、工具声明、完整对话、原始 wire payload，带 diff |
