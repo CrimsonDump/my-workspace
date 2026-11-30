@@ -14,14 +14,19 @@
  *          合并回点号桶（两处），旧中划线桶待确认无存活会话后删除。
  * Phase 2：/memory 整理命令（zellij pane 开新会话：改过时 / 合并重复 / 下沉 / 升级提案）、
  *          超限自动 spawn + pending 标记防抖。
+ *          2026-11-30 补：① 截断不再无声——警告里列出没注入的条目标题；② 注入时发现超限也
+ *          自动开整理（原先只认 write / edit 写本桶 MEMORY.md，bash / python 写和跨 cwd 写都漏了，
+ *          11-27 某个桶因此截了 110 次请求没人管），这条路径另有 12h 冷却（.review-last），
+ *          防止整理后仍超限时每轮都开。
  * Phase 3（未做，默认关）：agent_end 背景抽取。
  *
  * 配置（settings.json 顶层 "autoMem" 键，全部可省略）：
  *   { "enabled": true, "maxLines": 20, "maxBytes": 4096, "autoReview": true }
+ *   （本机 11-30 起 maxBytes 8192）
  *
  * zellij 集成：整理会话开在 zpi 配置的 zellij 会话里（~/.pi/agent/zpi/config.json 的
- * zellijSession，缺省 main）。该 pane 不进 zpi 的 registry，不会被闲置回收；用
- * `run -c`（close-on-exit），review 的 pi 退出后 pane 自行关闭。
+ * zellijSession，缺省 main；环境变量 PI_AUTO_MEM_ZELLIJ_SESSION 优先，测试用）。该 pane
+ * 不进 zpi 的 registry，不会被闲置回收；用 `run -c`（close-on-exit），review 的 pi 退出后 pane 自行关闭。
  */
 
 import { spawn } from "node:child_process";
@@ -32,6 +37,8 @@ import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent"
 const ENTRYPOINT = "MEMORY.md";
 const PENDING_FLAG = ".review-pending";
 const PENDING_TTL_MS = 6 * 60 * 60 * 1000; // 标记超过 6h 视为陈旧（review 中途被杀），允许重开
+const LAST_FLAG = ".review-last"; // 最近一次自动开整理的时间戳（review 不删）
+const INJECT_COOLDOWN_MS = 12 * 60 * 60 * 1000; // 注入路径触发的自动整理，两次之间至少隔 12h
 const REVIEW_ENV = "PI_AUTO_MEM_REVIEW"; // 整理会话自身置 1，其 tool_result 不再触发自动 spawn
 const PANE_NAME = "memory-review";
 
@@ -94,6 +101,15 @@ interface MemoryState {
   byteCount: number; // 原始字节数
   nearLimit: boolean; // ≥80% 上限
   truncated: boolean; // 超限已截断
+  dropped: string[]; // 被截掉的条目标题（`- **标题**` 里的标题；没有标题的行取开头）
+}
+
+function entryTitle(line: string): string | null {
+  const t = line.trim();
+  if (!t) return null;
+  const m = t.match(/^[-*]\s*\*\*(.+?)\*\*/);
+  if (m) return m[1];
+  return t.length > 40 ? `${t.slice(0, 40)}…` : t;
 }
 
 function readMemory(file: string, cfg: AutoMemConfig): MemoryState {
@@ -104,7 +120,7 @@ function readMemory(file: string, cfg: AutoMemConfig): MemoryState {
     raw = ""; // 不存在 / 读不了 → 当空
   }
   if (!raw.trim()) {
-    return { content: "", lineCount: 0, byteCount: 0, nearLimit: false, truncated: false };
+    return { content: "", lineCount: 0, byteCount: 0, nearLimit: false, truncated: false, dropped: [] };
   }
   const lines = raw.split("\n");
   const lineCount = lines.length;
@@ -116,6 +132,7 @@ function readMemory(file: string, cfg: AutoMemConfig): MemoryState {
       byteCount >= Math.ceil(cfg.maxBytes * 0.8));
 
   let content = raw;
+  let dropped: string[] = [];
   if (truncated) {
     // 先按行截，再按字节从尾部整行回退（不在行中间切）
     let kept = lines.slice(0, cfg.maxLines);
@@ -125,8 +142,9 @@ function readMemory(file: string, cfg: AutoMemConfig): MemoryState {
       kept = kept.slice(0, -1);
     }
     content = kept.join("\n");
+    dropped = lines.slice(kept.length).map(entryTitle).filter((t): t is string => t !== null);
   }
-  return { content, lineCount, byteCount, nearLimit, truncated };
+  return { content, lineCount, byteCount, nearLimit, truncated, dropped };
 }
 
 function buildSection(
@@ -176,6 +194,12 @@ function buildSection(
         `> ⚠️ 已截断（${mem.lineCount} 行 / ${mem.byteCount}B，超上限 ${cfg.maxLines} 行 / ${cfg.maxBytes}B）。` +
           "请当场整理或运行 /memory：合并重复、删过时条目、长期不碰的下沉 ARCHIVE.md。",
       );
+      if (mem.dropped.length) {
+        L.push(
+          `> 以下 ${mem.dropped.length} 条没注入，全文在 MEMORY.md（用到时 grep 标题）：` +
+            mem.dropped.map((t) => `「${t}」`).join("、"),
+        );
+      }
     }
   }
   return L.join("\n");
@@ -186,6 +210,8 @@ function buildSection(
 // ---------------------------------------------------------------------------
 
 function zpiZellijSession(): string {
+  const env = process.env.PI_AUTO_MEM_ZELLIJ_SESSION;
+  if (env && env.trim()) return env.trim();
   try {
     const cfg = JSON.parse(
       readFileSync(join(getAgentDir(), "zpi", "config.json"), "utf-8"),
@@ -293,6 +319,24 @@ function setPending(memDir: string): void {
   }
 }
 
+function touchLast(memDir: string): void {
+  try {
+    mkdirSync(memDir, { recursive: true });
+    writeFileSync(join(memDir, LAST_FLAG), new Date().toISOString());
+  } catch {
+    /* 写不进去就没有冷却，最多多开 */
+  }
+}
+
+/** 注入路径的冷却：最近一次自动整理距今 < 12h 则不再开 */
+function lastIsRecent(memDir: string): boolean {
+  try {
+    return Date.now() - statSync(join(memDir, LAST_FLAG)).mtimeMs < INJECT_COOLDOWN_MS;
+  } catch {
+    return false;
+  }
+}
+
 function clearPending(memDir: string): void {
   try {
     unlinkSync(pendingFlagPath(memDir));
@@ -391,6 +435,28 @@ export default function (pi: ExtensionAPI): void {
       event.systemPromptOptions.promptGuidelines.push(
         "You have a persistent memory across sessions — see the <memory> section.",
       );
+
+      // 注入时发现超限 → 自动开整理（兜住 bash / 跨 cwd 写入；有 pending 防抖 + 12h 冷却）
+      if (
+        mem.truncated &&
+        cfg.autoReview &&
+        !process.env[REVIEW_ENV] &&
+        !pendingIsFresh(memDir) &&
+        !lastIsRecent(memDir)
+      ) {
+        setPending(memDir);
+        touchLast(memDir);
+        const zs = zpiZellijSession();
+        const prompt = buildReviewPrompt(cfg, cwd, memDir, sessionsDir, "注入时发现 MEMORY.md 超限自动触发");
+        const r = await spawnReviewSession(zs, cwd, prompt);
+        notify(
+          ctx,
+          r.ok
+            ? `MEMORY.md 超限（注入已截断），已在 zellij(${zs}) 开启 memory-review 整理会话`
+            : `MEMORY.md 超限（注入已截断），自动整理会话开启失败（${r.error ?? "未知错误"}）；请手动运行 /memory`,
+          r.ok ? "info" : "warn",
+        );
+      }
     } catch {
       // 记忆注入失败不影响会话
     }
@@ -450,6 +516,7 @@ export default function (pi: ExtensionAPI): void {
       if (pendingIsFresh(memDir)) return; // 防抖：已有 review 在跑 / 刚跑过
 
       setPending(memDir);
+      touchLast(memDir);
       const zs = zpiZellijSession();
       const sessionsDir = join(agentDir, "sessions", bucket);
       const prompt = buildReviewPrompt(cfg, cwd, memDir, sessionsDir, "MEMORY.md 超限自动触发");
