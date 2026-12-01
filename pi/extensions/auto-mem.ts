@@ -1,7 +1,7 @@
 /**
  * auto-mem — pi 跨会话持久记忆（Phase 1 + 2）
  *
- * 设计文档：~/agentic/auto-mem-design.md（作者本机的设计与评估记录，不入仓）
+ * 设计文档：pi/docs/auto-mem-design.md（设计 v1 + 运行一周的评估）
  *
  * 每个 pi project（按启动 cwd）一个记忆桶 <agentDir>/memory/<bucket>/：
  *   MEMORY.md   活跃记忆，全文注入 system prompt 的 <memory> 段（cap：默认 20 行 / 4KB）

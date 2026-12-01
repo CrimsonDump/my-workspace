@@ -33,7 +33,7 @@ install.sh 幂等、可重复运行，做的事：
 
 | 扩展 | 一句话 |
 |---|---|
-| [`auto-mem.ts`](./pi/extensions/auto-mem.ts) | 跨会话持久记忆：按项目 cwd 分桶的 MEMORY.md 注入 system prompt，`/memory` 开整理会话 |
+| [`auto-mem.ts`](./pi/extensions/auto-mem.ts) | 跨会话持久记忆：按项目 cwd 分桶的 MEMORY.md 注入 system prompt，`/memory` 开整理会话；设计与运行一周的评估见 [`pi/docs/auto-mem-design.md`](./pi/docs/auto-mem-design.md) |
 | [`compact-guard.ts`](./pi/extensions/compact-guard.ts) | 上下文压缩后重锚：把被压掉的用户原话补回上下文，要求动手前重读本会话改过的文档、冲突以文件 / 原话为准 |
 | [`expand-tool-output.ts`](./pi/extensions/expand-tool-output.ts) | TUI 里把截断的工具输出原地展开到全量 |
 | [`zpi/`](./pi/extensions/zpi/) | 把子 pi 会话编排进专属 zellij 会话：`zpi_open` / `zpi_send` / `zpi_list` / `zpi_close`，idle 自动回收，会话文件保留可恢复 |
