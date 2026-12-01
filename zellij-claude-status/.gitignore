@@ -1,0 +1,10 @@
+# 编译产物与运行态（原独立仓的 .git/info/exclude 原样搬来）
+/plugin/target/
+/dist/
+__pycache__/
+*.pyc
+/3rdparty/*
+!/3rdparty/CLAUDE.md
+/state/*.json
+/state/*.lock
+/scripts/gen_theme/target/

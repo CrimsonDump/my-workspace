@@ -20,7 +20,7 @@ CC 没有 pi 那样的扩展钩子能接管「开会话」这一步，所以做�
 - 关 pane 只是断开查看端，**会话本身不动**：之后 Claude Code 自己的 supervisor 会把没人 attach 的闲置会话停掉（约 1 小时），对话保留，`claude attach <id>` 随时接回。
   反过来也要知道：attach 着的会话不会被 supervisor 停，这正是要回收 pane 的原因。
 - 标题：pane 命令先发一个 `✳ <会话名>` 的终端标题再 exec `claude attach`，并把 zellij 钉在命令 pane 上的命令行标题清掉——
-  这样 zellij-claude-status（独立项目，不在本仓）一类按标题认会话的插件能直接认出来（Claude 只在状态变化时才设标题，attach 到已经 idle 的会话不会马上有）。
+  这样 zellij-claude-status（本仓 `zellij-claude-status/`）一类按标题认会话的插件能直接认出来（Claude 只在状态变化时才设标题，attach 到已经 idle 的会话不会马上有）。
 - 不管手动开的 pane，不管别的 zellij 会话，不会新建 zellij 会话（目标会话没在跑就跳过并记日志）。
 
 ## 命令

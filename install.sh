@@ -93,7 +93,7 @@ if [ -f "$ZD/config.kdl" ]; then
     cp "$ZD/config.kdl" "$BAK"
     say "zellij：已有 config.kdl，备份到 $BAK"
     if grep -q '>>> zellij-claude-status' "$ZD/config.kdl" \
-        && [ -f "$HOME/zellij-claude-status/scripts/install.py" ]; then
+        && [ -f "$REPO/zellij-claude-status/dist/zellij-claude-status.wasm" ]; then
         CS_INJECT=1
     fi
 fi
@@ -102,7 +102,7 @@ say "zellij：config.kdl 已安装，scrollback_editor → $ZD/zellij_se.sh"
 
 if [ -n "$CS_INJECT" ]; then
     say "zellij：检测到 claude-status，跑它的 install.py 把 Alt q 等注入回来（它会再备份一次）"
-    python3 "$HOME/zellij-claude-status/scripts/install.py"
+    python3 "$REPO/zellij-claude-status/scripts/install.py"
 fi
 
 # ---------- Claude Code：zcc（新后台会话自动开 zellij pane） ----------

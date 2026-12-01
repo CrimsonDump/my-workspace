@@ -4,6 +4,7 @@
 
 - **pi/** —— [pi coding agent](https://github.com/earendil-works/pi-coding-agent) 的扩展、技能、搜索工具配置
 - **zellij/** —— zellij 终端复用器配置
+- **zellij-claude-status/** —— zellij 插件（Rust → wasm）：pane 标题和 tab 名上显示每个 claude 会话在跑还是在等你
 - **cc/** —— Claude Code 侧的工具：[`zcc`](./cc/zcc/)，新开的后台会话自动进 zellij pane（zpi 自动开 pane 的 CC 版）
 
 这不是（只是）pi 插件仓：整个仓同时注册为一个 pi package（见 `package.json`，指向 `pi/extensions`、`pi/vendor/pi-web-search-lite`、`pi/skills`），zellij 部分由 install.sh 安装到 `~/.config/zellij/`。
@@ -83,7 +84,7 @@ install.sh 首次安装写入模板；已有配置时对齐 fetch 两项 + userA
 - **选项**：`auto_layout false`、`advanced_mouse_actions false`、`pane_frame_style "titles"`、`scrollback_editor` 用 `zellij_se.sh`（先把 scrollback 拷到固定路径 `/tmp/scrollback` 再用 vim 打开）
 - **load_plugins**：显式保留官方的 `zellij:link`（0.44+ 点击 pane 里的文件路径直接打开）。定义整个块会替换官方默认，所以必须带上。
 
-claude-status 插件不在本仓（独立项目）；install.sh 装完基础配置后若检测到它，会自动重新注入。zellij 配置改动会热载，但 `load_plugins` / `plugins` 别名的改动需重启会话。
+claude-status 插件在本仓 [`zellij-claude-status/`](./zellij-claude-status/)（设计与实测记录见其 `docs/design.md`）：`scripts/build.sh` 编译出 `dist/zellij-claude-status.wasm`（不入仓），`scripts/install.py` 写进 config.kdl 的 `load_plugins` 与权限缓存（`--load-now <会话>` 在正在跑的会话里热加载），`Alt q` 收起、`Alt Shift q` 隐藏有焦点 pane 上的会话。install.sh 装完基础配置后，若以前装过它且编译产物在，会自动重新注入。zellij 配置改动会热载，但 `load_plugins` / `plugins` 别名的改动需重启会话。
 
 ## 环境要求
 

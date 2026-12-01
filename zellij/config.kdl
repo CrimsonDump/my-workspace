@@ -283,7 +283,7 @@ plugins {
 // eg. "https://example.com/my-plugin.wasm"
 // 定义 load_plugins 块会整体替换官方默认（默认只装 zellij:link），所以 link 必须留着——
 // 它负责点击 pane 里的文件路径直接打开（zellij 0.44+）。
-// claude-status 插件（独立项目，不在本仓）由它自己的 scripts/install.py 注入进这个块。
+// claude-status 插件（本仓 zellij-claude-status/）由它自己的 scripts/install.py 注入进这个块。
 load_plugins {
     "zellij:link"
 }
