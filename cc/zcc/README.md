@@ -9,7 +9,7 @@ CC 没有 pi 那样的扩展钩子能接管「开会话」这一步，所以做�
 | 情况 | 做法 |
 |---|---|
 | 新后台会话 | 在 `zellijSession`（默认 `main`）里开 pane 跑 `claude attach <job>`，pane 用 close-on-exit |
-| 往哪个 tab | 按位置找第一个「平铺终端 pane 数 < `maxPanesPerTab`」的 tab（所有终端 pane 都算，不只 zcc 开的）；都满了开新 tab `cc-N` |
+| 往哪个 tab | 按位置找第一个「终端 pane 数 < `maxPanesPerTab`」的 tab：该 tab 的**所有**终端 pane 都算，平铺和浮动、不管谁开的（手动、zpi、zcc）；插件 pane 和被 in-place 替换而隐藏的 pane 不算。都满了开新 tab `cc-N`。规则和 zpi 相同 |
 | 有全屏 pane 的 tab | 当作已满、不往里塞：往 tab 里加 pane 会取消它的全屏 |
 | 焦点 | 不抢：`run --tab-id` 和 `new-tab --no-focus` 都不动任何客户端的焦点 |
 | 用户在 agents view 里自己新建的会话 | 跳过（roster 里 `dispatch.source` 为 `spare`，用户正看着它） |
@@ -52,7 +52,7 @@ python3 cc/zcc/zcc.py watch           # watcher 本体（单例，cron 保活，
 |---|---|---|
 | `enabled` | `true` | 总开关 |
 | `zellijSession` | `main` | 往哪个 zellij 会话开 pane |
-| `maxPanesPerTab` | 8 | 每个 tab 平铺终端 pane 上限 |
+| `maxPanesPerTab` | 8 | 每个 tab 终端 pane 上限（平铺 + 浮动，含别人开的） |
 | `tabNamePrefix` | `cc-` | 新 tab 名 = 前缀 + 序号 |
 | `idleTimeoutMinutes` | 60 | 闲置多久关 pane；0 = 不回收 |
 | `keepPrefix` | `keep-` | 会话名以它开头的不回收 |

@@ -8,9 +8,11 @@ Claude Code counterpart of zpi's auto-pane behaviour (pi/extensions/zpi):
     new background jobs and opens a pane running `claude attach <job>` in the
     configured zellij session.
   * Tab packing: the first tab (by position) holding fewer than
-    maxPanesPerTab tiled terminal panes gets the pane; when every tab is full
-    a new tab is created.  All terminal panes count, not only ours.  A tab
-    with a fullscreen pane counts as full.
+    maxPanesPerTab terminal panes gets the pane; when every tab is full a new
+    tab is created.  Every terminal pane in the tab counts — tiled and
+    floating, whoever opened it (the user, zpi, zcc …); only plugin panes and
+    suppressed ones don't.  Same rule as zpi.  A tab with a fullscreen pane
+    counts as full.
   * Skipped: jobs created from an interactive agents view (roster
     dispatch.source "spare" — the user is already looking at it), and jobs
     some pane already shows (a `claude attach` client or a pane whose title
@@ -336,6 +338,25 @@ def _find_new_pane(zs: str, tab_id: int, short: str, claimed: str, known: set[st
     return None
 
 
+def pick_tab(tabs: list[tuple[int, int, str]], panes: list[dict], max_per_tab: int):
+    """First tab (by position) with room, or None when every tab is full.
+
+    Capacity counts every terminal pane in the tab — tiled and floating,
+    whoever opened it (the user, zpi, zcc …).  Plugin panes (tab-bar,
+    status-bar, background plugins) and suppressed panes (hidden behind an
+    in-place pane, same slot) don't count.  Same rule as zpi's pickTab.
+    """
+    counted = [p for p in terminal_panes(panes) if not p.get("is_suppressed")]
+    counts = Counter(p.get("tab_id") for p in counted)
+    # Adding a pane to a tab cancels its fullscreen pane (zellij 0.45.1);
+    # treat such tabs as full rather than disturb a view the user maximized.
+    fullscreen_tabs = {p.get("tab_id") for p in counted if p.get("is_fullscreen")}
+    return next(
+        (t for t in sorted(tabs, key=lambda t: t[1]) if t[0] not in fullscreen_tabs and counts[t[0]] < max_per_tab),
+        None,
+    )
+
+
 def open_pane(cfg: dict, short: str, st: dict) -> dict:
     """Open `claude attach <short>` in the zellij session; returns the registry entry."""
     zs = cfg["zellijSession"]
@@ -349,16 +370,8 @@ def open_pane(cfg: dict, short: str, st: dict) -> dict:
 
     panes = list_panes(zs)
     known = {pane_ref(p) for p in terminal_panes(panes)}
-    tiled = [p for p in terminal_panes(panes) if not p.get("is_floating") and not p.get("is_suppressed")]
-    counts = Counter(p.get("tab_id") for p in tiled)
-    # Adding a pane to a tab cancels its fullscreen pane (zellij 0.45.1);
-    # treat such tabs as full rather than disturb a view the user maximized.
-    fullscreen_tabs = {p.get("tab_id") for p in tiled if p.get("is_fullscreen")}
     tabs = list_tabs(zs)
-    target = next(
-        (t for t in tabs if t[0] not in fullscreen_tabs and counts[t[0]] < int(cfg["maxPanesPerTab"])),
-        None,
-    )
+    target = pick_tab(tabs, panes, int(cfg["maxPanesPerTab"]))
 
     pane = None
     tab_id = -1

@@ -3,13 +3,15 @@
  *
  * Every session (top-level or zpi-spawned) gets the same toolkit:
  *   - zpi_open:  spawn a child pi in a pane of the configured zellij session,
- *                with tab packing (max N panes per tab) and a nesting depth guard
+ *                with tab packing (a tab is full at N panes counting *every*
+ *                terminal pane in it — user, zpi, cc/zcc, floating — then a
+ *                new tab opens) and a nesting depth guard
  *   - zpi_send:  inject a message into a target session's pane (registry name,
  *                or omitted/"parent" = the session that spawned this one);
  *                works mid-run, pi queues it as steering input
  *   - zpi_list:  list zpi sessions with live status
  *   - zpi_close: close any zpi session's pane (pi session file survives)
- *   - /zpi:      status;  /zpi tidy: restack panes, rename tabs, drop empty tabs
+ *   - /zpi:      status;  /zpi tidy: restack zpi panes, rename zpi-only tabs
  *
  * Every tool is available to every session — zpi has no "child" role, only
  * identity attributes: ZPI_SESSION_ID (registry-tracked), ZPI_PARENT
@@ -155,6 +157,63 @@ async function listPanes(zs: string): Promise<PaneInfo[]> {
 		if (m) panes.push({ id: m[1], type: m[2], title: m[3].trim() });
 	}
 	return panes;
+}
+
+/** One pane from `list-panes -a -j` (only the fields zpi reads). */
+export interface PaneDetail {
+	id: number; // bare number; terminal panes are referred to as "terminal_<id>"
+	is_plugin?: boolean;
+	is_floating?: boolean;
+	is_suppressed?: boolean;
+	is_fullscreen?: boolean;
+	tab_id?: number;
+	title?: string;
+}
+
+async function listPanesDetailed(zs: string): Promise<PaneDetail[]> {
+	const r = await zj(["-s", zs, "action", "list-panes", "-a", "-j"]);
+	try {
+		const v = JSON.parse(r.stdout || "[]");
+		return Array.isArray(v) ? v.filter((p) => p && typeof p === "object") : [];
+	} catch {
+		return [];
+	}
+}
+
+/**
+ * Panes that occupy a tab's capacity: every terminal pane, tiled or floating,
+ * whoever opened it (the user, zpi, cc/zcc …). Plugin panes (tab-bar,
+ * status-bar, background plugins) and suppressed panes (hidden behind an
+ * in-place pane, same slot) don't count.
+ */
+export function countedPanes(panes: PaneDetail[]): PaneDetail[] {
+	return panes.filter((p) => !p.is_plugin && !p.is_suppressed);
+}
+
+/**
+ * Tab packing, same rule as cc/zcc: the first tab (by position) holding fewer
+ * than maxPerTab counted panes, or undefined when every tab is full. A tab
+ * with a fullscreen pane counts as full: adding a pane cancels its fullscreen
+ * view (zellij 0.45.1).
+ */
+export function pickTab(tabs: TabInfo[], panes: PaneDetail[], maxPerTab: number): number | undefined {
+	const counts = new Map<number, number>();
+	const fullscreen = new Set<number>();
+	for (const p of countedPanes(panes)) {
+		if (p.tab_id === undefined) continue;
+		counts.set(p.tab_id, (counts.get(p.tab_id) ?? 0) + 1);
+		if (p.is_fullscreen) fullscreen.add(p.tab_id);
+	}
+	const sorted = [...tabs].sort((a, b) => a.position - b.position);
+	return sorted.find((t) => !fullscreen.has(t.id) && (counts.get(t.id) ?? 0) < maxPerTab)?.id;
+}
+
+/** Next free "agents-N" tab name (tab names may carry a status-plugin suffix, e.g. "agents-2 ✋1"). */
+function nextTabName(tabs: TabInfo[]): string {
+	const taken = new Set(tabs.map((t) => t.name.split(" ")[0]));
+	let n = tabs.length + 1;
+	while (taken.has(`agents-${n}`)) n++;
+	return `agents-${n}`;
 }
 
 async function listTabs(zs: string): Promise<TabInfo[]> {
@@ -356,23 +415,81 @@ function defaultName(task: string): string {
 	return s || "agent";
 }
 
-async function pickOrCreateTab(zs: string, entries: ZpiEntry[], maxPerTab: number): Promise<number> {
+/** Poll list-panes for a terminal pane in `tabId` that was not there before. */
+async function waitNewPane(
+	zs: string,
+	tabId: number,
+	known: Set<number>,
+	match: (p: PaneDetail) => boolean,
+): Promise<PaneDetail | undefined> {
+	for (let i = 0; i < 10; i++) {
+		await new Promise((res) => setTimeout(res, 300));
+		const pane = (await listPanesDetailed(zs)).find(
+			(p) => !p.is_plugin && p.tab_id === tabId && !known.has(p.id) && match(p),
+		);
+		if (pane) return pane;
+	}
+	return undefined;
+}
+
+/**
+ * Start `cmd` in a new close-on-exit pane named `name`: in the first tab with
+ * room (pickTab), else in a new tab created *with the command* — so the tab
+ * holds no stray default shell — and `--no-focus`, so no attached client is
+ * switched to it (a plain new-tab switches them, zellij 0.45.1). zellij's exit
+ * codes and printed ids lie, so the result is re-verified with list-panes.
+ */
+export async function placePane(
+	zs: string,
+	maxPerTab: number,
+	name: string,
+	cwd: string,
+	cmd: string[],
+): Promise<{ paneId: string; tabId: number }> {
 	const tabs = await listTabs(zs);
-	const countPerTab = new Map<number, number>();
-	for (const e of entries) {
-		if (e.closedAt) continue;
-		countPerTab.set(e.tabId, (countPerTab.get(e.tabId) ?? 0) + 1);
+	const before = await listPanesDetailed(zs);
+	const known = new Set(before.filter((p) => !p.is_plugin).map((p) => p.id));
+	const tabId = pickTab(tabs, before, maxPerTab);
+
+	if (tabId !== undefined) {
+		const r = await zj(["-s", zs, "run", "--tab-id", String(tabId), "-n", name, "--cwd", cwd, "-c", "--", ...cmd]);
+		const claimed = r.stdout.trim();
+		const pane = await waitNewPane(zs, tabId, known, (p) => `terminal_${p.id}` === claimed || p.title === name);
+		if (!pane) {
+			throw new Error(
+				`Pane for "${name}" did not appear in tab ${tabId} (zellij said "${claimed || "nothing"}"; stderr: ${r.stderr.trim() || "none"})`,
+			);
+		}
+		return { paneId: `terminal_${pane.id}`, tabId };
 	}
-	for (const t of tabs) {
-		if ((countPerTab.get(t.id) ?? 0) < maxPerTab) return t.id;
+
+	const tabName = nextTabName(tabs);
+	const r = await zj([
+		"-s",
+		zs,
+		"action",
+		"new-tab",
+		"--no-focus",
+		"--name",
+		tabName,
+		"--close-on-exit",
+		"--cwd",
+		cwd,
+		"--",
+		...cmd,
+	]);
+	const newTab = Number(r.stdout.trim());
+	if (!r.stdout.trim() || !Number.isFinite(newTab)) {
+		throw new Error(`Failed to create tab "${tabName}": ${r.stderr.trim() || r.stdout.trim() || "no tab id returned"}`);
 	}
-	const name = `agents-${tabs.length + 1}`;
-	const r = await zj(["-s", zs, "action", "new-tab", "--name", name]);
-	const id = Number(r.stdout.trim());
-	if (!Number.isFinite(id)) {
-		throw new Error(`Failed to create tab "${name}": ${r.stderr.trim() || "no tab id returned"}`);
+	const pane = await waitNewPane(zs, newTab, known, () => true);
+	if (!pane) {
+		throw new Error(`Pane for "${name}" did not appear in new tab "${tabName}" (${newTab}; stderr: ${r.stderr.trim() || "none"})`);
 	}
-	return id;
+	const paneId = `terminal_${pane.id}`;
+	// new-tab has no pane-name flag; name it like `run -n` would.
+	await zj(["-s", zs, "action", "rename-pane", "-p", paneId, name]);
+	return { paneId, tabId: newTab };
 }
 
 interface OpenOptions {
@@ -389,9 +506,6 @@ async function openAgent(cfg: ZpiConfig, opts: OpenOptions): Promise<ZpiEntry> {
 	await ensureZellijSession(zs);
 
 	const sessionId = `zpi-${slugify(opts.name)}-${randomSuffix()}`;
-	const entries = loadRegistry();
-	const tabId = await pickOrCreateTab(zs, entries, cfg.maxPanesPerTab);
-
 	const piArgs = ["pi", "--session-id", sessionId, "-n", opts.name];
 	if (opts.model) piArgs.push("--model", opts.model);
 	const reportTail = opts.parentRef
@@ -409,18 +523,7 @@ async function openAgent(cfg: ZpiConfig, opts: OpenOptions): Promise<ZpiEntry> {
 		if (process.env.ZPI_SESSION_ID) envCmd.push(`ZPI_PARENT_SID=${process.env.ZPI_SESSION_ID}`);
 	}
 
-	const r = await zj([
-		"-s",
-		zs,
-		"run",
-		"--tab-id",
-		String(tabId),
-		"-n",
-		opts.name,
-		"--cwd",
-		opts.cwd,
-		"-c",
-		"--",
+	const { paneId, tabId } = await placePane(zs, cfg.maxPanesPerTab, opts.name, opts.cwd, [
 		// absolute path: a PATH shadowing "env" (e.g. a sourced ~/.local/bin/env
 		// path-setup script) would silently swallow the command and kill the pane
 		"/usr/bin/env",
@@ -428,27 +531,13 @@ async function openAgent(cfg: ZpiConfig, opts: OpenOptions): Promise<ZpiEntry> {
 		...piArgs,
 	]);
 
-	// zellij may print a phantom pane id on failure (exit codes lie), so
-	// verify the pane actually exists; creation can also lag slightly.
-	const claimed = r.stdout.trim();
-	let pane: PaneInfo | undefined;
-	for (let i = 0; i < 10 && !pane; i++) {
-		await new Promise((res) => setTimeout(res, 300));
-		const panes = await listPanes(zs);
-		pane = panes.find((p) => p.type === "terminal" && (p.id === claimed || p.title === opts.name));
-	}
-	if (!pane) {
-		throw new Error(
-			`Pane for "${opts.name}" did not appear (zellij said "${claimed || "nothing"}"; stderr: ${r.stderr.trim() || "none"})`,
-		);
-	}
-
+	const entries = loadRegistry();
 	const now = Date.now();
 	const entry: ZpiEntry = {
 		sessionId,
 		name: opts.name,
 		task: opts.task,
-		paneId: pane.id,
+		paneId,
 		tabId,
 		cwd: opts.cwd,
 		model: opts.model,
@@ -457,7 +546,7 @@ async function openAgent(cfg: ZpiConfig, opts: OpenOptions): Promise<ZpiEntry> {
 	};
 	entries.push(entry);
 	saveRegistry(entries);
-	lastActivity.set(pane.id, now);
+	lastActivity.set(paneId, now);
 	restartSubscriber(zs, entries.filter((e) => !e.closedAt).map((e) => e.paneId));
 	return entry;
 }
@@ -601,8 +690,13 @@ async function tidy(cfg: ZpiConfig): Promise<string> {
 		}
 	}
 
-	// 2. Stack each tab's panes and rename tabs sequentially.
+	// 2. Stack each tab's zpi panes; rename tabs that hold only zpi panes.
+	// Tabs are never closed: the zellij session is shared (user / cc/zcc panes
+	// live there too), so a tab without zpi panes is someone else's, and a tab
+	// zpi opened closes by itself with its last close-on-exit pane.
 	const active = entries.filter((e) => !e.closedAt);
+	const activeIds = new Set(active.map((e) => e.paneId));
+	const detailed = countedPanes(await listPanesDetailed(zs));
 	const byTab = new Map<number, ZpiEntry[]>();
 	for (const e of active) {
 		const list = byTab.get(e.tabId) ?? [];
@@ -610,20 +704,17 @@ async function tidy(cfg: ZpiConfig): Promise<string> {
 		byTab.set(e.tabId, list);
 	}
 	let index = 1;
-	for (let i = 0; i < tabs.length; i++) {
-		const t = tabs[i];
+	for (const t of tabs) {
 		const group = byTab.get(t.id);
-		if (!group || group.length === 0) {
-			if (i > 0) {
-				// The first tab also hosts the base "sleep infinity" pane; keep it.
-				await zj(["-s", zs, "action", "close-tab-by-id", String(t.id)]);
-				actions.push(`关闭空 tab ${t.id} (${t.name})`);
-			}
+		if (!group || group.length === 0) continue;
+		await zj(["-s", zs, "action", "stack-panes", "--", ...group.map((e) => e.paneId)]);
+		const others = detailed.filter((p) => p.tab_id === t.id && !activeIds.has(`terminal_${p.id}`)).length;
+		if (others > 0) {
+			actions.push(`tab ${t.name}: 堆叠 ${group.length} 个 zpi pane（另有 ${others} 个非 zpi pane，tab 名不动）`);
 			continue;
 		}
-		await zj(["-s", zs, "action", "stack-panes", "--", ...group.map((e) => e.paneId)]);
 		const newName = `agents-${index++}`;
-		if (t.name !== newName) {
+		if (t.name.split(" ")[0] !== newName) {
 			await zj(["-s", zs, "action", "rename-tab-by-id", String(t.id), newName]);
 		}
 		actions.push(`tab ${newName}: 堆叠 ${group.length} 个 pane`);
