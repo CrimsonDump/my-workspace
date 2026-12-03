@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""zcc — give every new Claude Code background session its own zellij pane.
+"""zcc — give every new or revived Claude Code background session its own zellij pane.
 
 Claude Code counterpart of zpi's auto-pane behaviour (pi/extensions/zpi):
 
   * A singleton watcher (`zcc.py watch`, kept alive by a once-a-minute cron
     line; a flock makes extra copies exit at once) polls ~/.claude/jobs/ for
-    new background jobs and opens a pane running `claude attach <job>` in the
-    configured zellij session.
+    new background jobs, and the daemon roster for jobs whose live worker
+    process is new (`claude respawn`, a stopped session started again), and
+    opens a pane running `claude attach <job>` in the configured zellij
+    session.  Workers already running when the watcher starts are the
+    baseline and are not revisited.
   * Tab packing: the first tab (by position) holding fewer than
     maxPanesPerTab terminal panes gets the pane; when every tab is full a new
     tab is created.  Every terminal pane in the tab counts — tiled and
@@ -251,6 +254,40 @@ def roster_workers() -> dict:
     return w if isinstance(w, dict) else {}
 
 
+def live_workers() -> dict[str, int]:
+    """jobId -> pid of the live worker process running it (roster.json)."""
+    out: dict[str, int] = {}
+    for short, w in roster_workers().items():
+        if isinstance(w, dict) and pid_alive(w.get("pid")):
+            out[short] = int(w["pid"])
+    return out
+
+
+def revived_jobs(prev: dict[str, int], cur: dict[str, int]) -> list[str]:
+    """Jobs whose live worker is new since `prev`: none -> some, or another pid.
+
+    That is `claude respawn` (which also ends any attached viewer) or a
+    stopped session started again.  A brand-new job shows up
+    here as well; the caller's pending dict dedups it with the jobs-dir scan.
+    """
+    return sorted(s for s, pid in cur.items() if prev.get(s) != pid)
+
+
+def recently_started(now: float, window: float) -> list[str]:
+    """Jobs whose live worker started within `window` seconds of `now`."""
+    out = []
+    for short, w in roster_workers().items():
+        if not isinstance(w, dict) or not pid_alive(w.get("pid")):
+            continue
+        try:
+            started = float(w.get("startedAt") or 0) / 1000
+        except (TypeError, ValueError):
+            continue
+        if now - started < window:
+            out.append(short)
+    return sorted(out)
+
+
 def sessions_by_job() -> dict[str, dict]:
     """jobId -> registry record of the live process running that job."""
     out: dict[str, dict] = {}
@@ -304,6 +341,42 @@ def save_registry(entries: list[dict]) -> None:
     week_ago = time.time() - 7 * 86400
     keep = [e for e in entries if not e.get("closedAt") or e["closedAt"] > week_ago]
     write_json_atomic(REGISTRY_PATH, keep)
+
+
+def zcc_pane_up(cfg: dict, short: str) -> bool:
+    """Whether a pane zcc opened for this job is still showing it.
+
+    Registry entries whose pane is gone (the session was stopped, so its
+    `claude attach` exited) are closed here instead of at the next reap pass,
+    so a session respawned within that window still gets a new pane.
+    """
+    entries = load_registry()
+    mine = [e for e in entries if e.get("job") == short and not e.get("closedAt")]
+    if not mine:
+        return False
+    up = closed = False
+    now = time.time()
+    by_zs: dict[str, dict | None] = {}
+    for e in mine:
+        zs = e.get("zellijSession") or cfg["zellijSession"]
+        if zs not in by_zs:
+            alive = session_alive(zs)
+            by_zs[zs] = {pane_ref(p): p for p in terminal_panes(list_panes(zs))} if alive else None
+        live = by_zs[zs]
+        if live is None:
+            up = True  # zellij session down: can't tell, keep the entry
+            continue
+        p = live.get(e["paneId"])
+        if p is not None and f"attach {short}" in (p.get("terminal_command") or ""):
+            up = True
+            continue
+        e["closedAt"] = now
+        e["closedReason"] = "pane gone (session ended or pane closed)"
+        closed = True
+        log(f"{short}: zcc pane {e['paneId']} is gone; registry entry closed")
+    if closed:
+        save_registry(entries)
+    return up
 
 
 # ---------------------------------------------------------------------------
@@ -437,7 +510,7 @@ def consider(cfg: dict, short: str, first_seen: float, force: bool = False) -> s
         pat = cfg.get("skipNamePattern") or ""
         if pat and re.search(pat, name):
             return "skip: name matches skipNamePattern"
-    if any(e.get("job") == short and not e.get("closedAt") for e in load_registry()):
+    if zcc_pane_up(cfg, short):
         return "skip: already has a zcc pane"
     zs = cfg["zellijSession"]
     if not force:
@@ -541,7 +614,16 @@ def cmd_watch(_args) -> int:
         # dir's ctime: live jobs rewrite state.json, which bumps it.
         if now - created_at(job_state(d.name)) < 120:
             pending[d.name] = now
-    log(f"watch: started pid={os.getpid()} session={load_config()['zellijSession']} known_jobs={len(seen)} pending={sorted(pending)}")
+    # Workers running now are the baseline: only a worker that appears or
+    # changes pid from here on (respawn, wake-up) is looked at, plus one that
+    # started just before this (re)start.
+    workers = live_workers()
+    for short in recently_started(now, 120):
+        pending.setdefault(short, now)
+    log(
+        f"watch: started pid={os.getpid()} session={load_config()['zellijSession']} "
+        f"known_jobs={len(seen)} live_workers={len(workers)} pending={sorted(pending)}"
+    )
 
     last_reap = 0.0
     while True:
@@ -554,6 +636,13 @@ def cmd_watch(_args) -> int:
             for short in current - seen:
                 pending.setdefault(short, time.time())
             seen = current
+            cur_workers = live_workers()
+            for short in revived_jobs(workers, cur_workers):
+                if short not in pending:  # a brand-new job is already pending
+                    pending[short] = time.time()
+                    if short in current:
+                        log(f"{short}: worker (re)started (pid {workers.get(short, '-')} -> {cur_workers[short]})")
+            workers = cur_workers
             if not cfg.get("enabled", True):
                 pending.clear()
             for short, t0 in list(pending.items()):
