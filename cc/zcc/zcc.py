@@ -178,13 +178,14 @@ def fmt_age(seconds: float) -> str:
 # ---------------------------------------------------------------------------
 
 
-def zj(args: list[str], timeout: float = 10) -> subprocess.CompletedProcess:
+def zj(args: list[str], timeout: float = 10, extra_env: dict | None = None) -> subprocess.CompletedProcess:
     env = dict(os.environ)
     # cron and Claude background sessions lack it; zellij then looks for its
     # sockets under /tmp and reports "There is no active session!".
     env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
     for k in ("ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID"):
         env.pop(k, None)
+    env.update(extra_env or {})
     return subprocess.run(
         [which("zellij"), *args], capture_output=True, text=True, timeout=timeout, env=env
     )
@@ -430,6 +431,72 @@ def pick_tab(tabs: list[tuple[int, int, str]], panes: list[dict], max_per_tab: i
     )
 
 
+def grid_split(panes: list[dict], tab_id: int, max_per_tab: int) -> tuple[int, str] | None:
+    """(pane id, "right" | "down"): which pane of the tab to split, and how,
+    so the tab fills up as a 2 x ceil(max_per_tab / 2) grid -- 8 panes are
+    2 rows x 4 columns.  None when the tab has no tiled terminal pane.
+
+    zellij's own spot for a new pane (split the biggest one; auto_layout is
+    off in our config) is not a grid: 1 -> 8 panes into an empty 280x71 tab
+    gives four 140x18 + four 70x35, and closed panes skew it further.  Rule:
+    the biggest tiled pane (ties: top, then left); in grid cells, split it
+    right if it is at least twice as wide as tall, else down if it spans both
+    rows, else right if wider than one cell; a pane already one cell big
+    (irregular tab) splits along its long edge.  Order: 1 -> 2 side by side ->
+    2 x 2 -> top row to 4 -> bottom row to 4; when a pane closes, the
+    neighbour that took its space is split next, which restores the grid.
+    Same rule as zpi's gridSplit and the job runner's grid_split.
+    """
+    ps = [
+        p for p in panes
+        if p.get("tab_id") == tab_id and not p.get("is_plugin") and not p.get("is_floating")
+        and not p.get("is_suppressed") and p.get("pane_columns") and p.get("pane_rows")
+    ]
+    if not ps:
+        return None
+    x0 = min(p["pane_x"] for p in ps)
+    y0 = min(p["pane_y"] for p in ps)
+    cell_w = (max(p["pane_x"] + p["pane_columns"] for p in ps) - x0) / max(1, -(-max_per_tab // 2))
+    cell_h = (max(p["pane_y"] + p["pane_rows"] for p in ps) - y0) / 2
+    p = max(ps, key=lambda p: (p["pane_columns"] * p["pane_rows"], -p["pane_y"], -p["pane_x"]))
+    cw, ch = round(p["pane_columns"] / cell_w), round(p["pane_rows"] / cell_h)
+    if cw >= 2 and cw >= 2 * ch:
+        return p["id"], "right"
+    if ch >= 2:
+        return p["id"], "down"
+    if cw >= 2:
+        return p["id"], "right"
+    return p["id"], "right" if p["pane_columns"] > 2 * p["pane_rows"] else "down"
+
+
+def run_in_grid(zs: str, panes: list[dict], tab_id: int, max_per_tab: int, args: list[str]) -> subprocess.CompletedProcess:
+    """`zellij run <args>` into the tab, splitting the pane grid_split picks.
+
+    With --tab-id zellij splits the tab's active pane and ignores
+    ZELLIJ_PANE_ID.  Without it, `run --no-focus --direction D` under ZELLIJ=0,
+    ZELLIJ_SESSION_NAME and ZELLIJ_PANE_ID=<pane> splits exactly that pane (in
+    whatever tab) and leaves every client's focus alone (zellij 0.45.1).
+    When the target pane closed after the listing (or the env names another
+    session) zellij still exits 0 and prints a pane id but opens nothing, so
+    the claimed pane is looked up in the tab first.  Falls back to
+    `run --tab-id` when there is nothing to split or the split opened nothing.
+    """
+    split = grid_split(panes, tab_id, max_per_tab)
+    if split:
+        pid, direction = split
+        r = zj(
+            ["-s", zs, "run", "--no-focus", "--direction", direction, *args],
+            extra_env={"ZELLIJ": "0", "ZELLIJ_SESSION_NAME": zs, "ZELLIJ_PANE_ID": str(pid)},
+        )
+        claimed = r.stdout.strip()
+        for _ in range(8 if r.returncode == 0 else 0):
+            time.sleep(0.4)
+            if any(pane_ref(p) == claimed and p.get("tab_id") == tab_id for p in terminal_panes(list_panes(zs))):
+                return r
+        log(f"grid run next to terminal_{pid} opened nothing ({r.stderr.strip() or 'no stderr'}); plain run")
+    return zj(["-s", zs, "run", "--tab-id", str(tab_id), *args])
+
+
 def open_pane(cfg: dict, short: str, st: dict) -> dict:
     """Open `claude attach <short>` in the zellij session; returns the registry entry."""
     zs = cfg["zellijSession"]
@@ -450,7 +517,7 @@ def open_pane(cfg: dict, short: str, st: dict) -> dict:
     tab_id = -1
     if target is not None:
         tab_id = target[0]
-        r = zj(["-s", zs, "run", "--tab-id", str(tab_id), "-c", "--cwd", cwd, "--", *cmd])
+        r = run_in_grid(zs, panes, tab_id, int(cfg["maxPanesPerTab"]), ["-c", "--cwd", cwd, "--", *cmd])
         pane = _find_new_pane(zs, tab_id, short, r.stdout.strip(), known)
         if pane is None:
             log(f"{short}: run into tab {tab_id} did not produce a pane ({r.stderr.strip() or 'no stderr'}); trying a new tab")

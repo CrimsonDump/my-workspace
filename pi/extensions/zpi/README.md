@@ -7,7 +7,7 @@
 
 | 工具 | 作用 |
 |---|---|
-| `zpi_open` | 在配置的 zellij 会话里开 pane 跑新 pi，下发任务；每 tab 最多 8 个 pane（该 tab **所有**终端 pane 都算：平铺和浮动、手动 / zpi / zcc 开的；插件 pane 不算；有全屏 pane 的 tab 算满），都满了开新 tab（`new-tab --no-focus` 直接带命令开：不抢焦点、不留空 shell）；嵌套深度受 maxDepth 限制 |
+| `zpi_open` | 在配置的 zellij 会话里开 pane 跑新 pi，下发任务；每 tab 最多 8 个 pane（该 tab **所有**终端 pane 都算：平铺和浮动、手动 / zpi / zcc 开的；插件 pane 不算；有全屏 pane 的 tab 算满），tab 里按 2 行 × 4 列的网格切（`gridSplit`：选最大的平铺 pane 定向切，满 8 个 = 2×4，和 zcc 的 `grid_split` 同一规则）；都满了开新 tab（`new-tab --no-focus` 直接带命令开：不抢焦点、不留空 shell）；嵌套深度受 maxDepth 限制 |
 | `zpi_send` | 消息注入。`target`（会话名/session id，必填）→ 发给该会话（zpi 亲生或 pi-agents 里的手动 pi 会话，含 shell 开的 "π - 名字" 和 `zellij run -- pi` 命令式两种形态）；`target="parent"` → 回话给派生本会话的会话（经 ZPI_PARENT 环境变量，无需名字）。目标运行中投递时智能中断：无工具在执行则先 Escape 打断当前轮、消息立即生效；有工具在执行则不中断、steering 等本轮安全落地 |
 | `zpi_list` | 列出 pi-agents 管理域内全部会话：`[zpi]` 亲生（idle/任务/resume 句柄）、`[手动]` shell 开的、`[手动·命令式]` 直启的、`[其他]` 非 pi pane |
 | `zpi_close` | 关闭域内任意 pi 会话的 pane（含手建的；关自己时走优雅退出）。pi 会话文件保留，可 `pi --session-id <id>` 恢复 |
@@ -51,7 +51,8 @@
 ## 已知的 zellij 0.45.1 坑（代码已防御）
 
 - CLI 失败也返回退出码 0，且可能打印不存在的 pane id → 所有变更后用 `list-panes` 复核
-- `run --no-focus` 跨会话静默失败 → 不使用；新增 pane 时若用户正 attached 可能跳焦
+- `run --no-focus` 在环境里的会话名和 `-s` 不一致、或 `ZELLIJ_PANE_ID` 指向已关掉的 pane 时静默失败（退出码 0、打印一个不存在的 pane id）→ 定向切时把 `ZELLIJ=0` / `ZELLIJ_SESSION_NAME` / `ZELLIJ_PANE_ID` 都设成目标会话和目标 pane，切完用 `list-panes` 确认报出的 pane 真出现了，没出现就退回 `run --tab-id`
+- `run --tab-id` 只会切该 tab 的活动 pane（无视 `ZELLIJ_PANE_ID`），不带方向时切最大的 pane，排不成网格 → 定向切用不带 `--tab-id` 的 `run --no-focus --direction`
 - 不带 `--no-focus` 的 `new-tab` 会把已 attach 的客户端切到新 tab → 开新 tab 一律 `--no-focus`
 - 没有客户端 attach 的会话里，新 tab 尺寸只有 1×1，往里加的 pane 会被直接丢掉（命令照样报成功）→ 靠 `list-panes` 复核兜住、报错；测试要先挂一个有尺寸的客户端
 - `toggle-fullscreen` 只对客户端正在看的 tab 生效；单 pane 的 tab 全屏是空操作

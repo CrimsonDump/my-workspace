@@ -125,9 +125,12 @@ interface ZjResult {
 	stderr: string;
 }
 
-function zj(args: string[]): Promise<ZjResult> {
+function zj(args: string[], env?: Record<string, string>): Promise<ZjResult> {
 	return new Promise((resolve) => {
-		const child = spawn("zellij", args, { stdio: ["ignore", "pipe", "pipe"] });
+		const child = spawn("zellij", args, {
+			stdio: ["ignore", "pipe", "pipe"],
+			...(env ? { env: { ...process.env, ...env } } : {}),
+		});
 		let stdout = "";
 		let stderr = "";
 		child.stdout.on("data", (d) => (stdout += d.toString()));
@@ -168,6 +171,10 @@ export interface PaneDetail {
 	is_fullscreen?: boolean;
 	tab_id?: number;
 	title?: string;
+	pane_x?: number;
+	pane_y?: number;
+	pane_columns?: number;
+	pane_rows?: number;
 }
 
 async function listPanesDetailed(zs: string): Promise<PaneDetail[]> {
@@ -206,6 +213,86 @@ export function pickTab(tabs: TabInfo[], panes: PaneDetail[], maxPerTab: number)
 	}
 	const sorted = [...tabs].sort((a, b) => a.position - b.position);
 	return sorted.find((t) => !fullscreen.has(t.id) && (counts.get(t.id) ?? 0) < maxPerTab)?.id;
+}
+
+/**
+ * Which pane of the tab to split, and how, so the tab fills up as a
+ * 2 x ceil(maxPerTab / 2) grid: 8 panes are 2 rows x 4 columns. undefined when
+ * the tab has no tiled terminal pane.
+ *
+ * zellij's own spot for a new pane (split the biggest one; auto_layout is off
+ * in our config) is not a grid: 1 -> 8 panes into an empty 280x71 tab gives
+ * four 140x18 + four 70x35, and closed panes skew it further. Rule: the
+ * biggest tiled pane (ties: top, then left); in grid cells, split it right if
+ * it is at least twice as wide as tall, else down if it spans both rows, else
+ * right if wider than one cell; a pane already one cell big (irregular tab)
+ * splits along its long edge. Order: 1 -> 2 side by side -> 2 x 2 -> top row
+ * to 4 -> bottom row to 4; when a pane closes, the neighbour that took its
+ * space is split next, which restores the grid. Same rule as cc/zcc's
+ * grid_split and the job runner's grid_split: change all three together.
+ */
+export function gridSplit(
+	panes: PaneDetail[],
+	tabId: number,
+	maxPerTab: number,
+): { paneId: number; direction: "right" | "down" } | undefined {
+	const ps = panes.filter(
+		(p) => p.tab_id === tabId && !p.is_plugin && !p.is_floating && !p.is_suppressed && p.pane_columns && p.pane_rows,
+	) as Required<Pick<PaneDetail, "id" | "pane_x" | "pane_y" | "pane_columns" | "pane_rows">>[];
+	if (ps.length === 0) return undefined;
+	const x0 = Math.min(...ps.map((p) => p.pane_x));
+	const y0 = Math.min(...ps.map((p) => p.pane_y));
+	const cellW = (Math.max(...ps.map((p) => p.pane_x + p.pane_columns)) - x0) / Math.max(1, Math.ceil(maxPerTab / 2));
+	const cellH = (Math.max(...ps.map((p) => p.pane_y + p.pane_rows)) - y0) / 2;
+	// biggest area; ties: top, then left
+	const p = ps.reduce((best, q) => {
+		const a = q.pane_columns * q.pane_rows;
+		const b = best.pane_columns * best.pane_rows;
+		if (a !== b) return a > b ? q : best;
+		if (q.pane_y !== best.pane_y) return q.pane_y < best.pane_y ? q : best;
+		return q.pane_x < best.pane_x ? q : best;
+	});
+	// Python's round() (half to even), so all three copies agree on exact halves
+	const pyRound = (v: number) => {
+		const f = Math.floor(v);
+		const d = v - f;
+		return d > 0.5 || (d === 0.5 && f % 2 === 1) ? f + 1 : f;
+	};
+	const cw = pyRound(p.pane_columns / cellW);
+	const ch = pyRound(p.pane_rows / cellH);
+	if (cw >= 2 && cw >= 2 * ch) return { paneId: p.id, direction: "right" };
+	if (ch >= 2) return { paneId: p.id, direction: "down" };
+	if (cw >= 2) return { paneId: p.id, direction: "right" };
+	return { paneId: p.id, direction: p.pane_columns > 2 * p.pane_rows ? "right" : "down" };
+}
+
+/**
+ * `zellij run <args>` into the tab, splitting the pane gridSplit picks. With
+ * --tab-id zellij splits the tab's active pane and ignores ZELLIJ_PANE_ID;
+ * without it, `run --no-focus --direction D` under ZELLIJ=0,
+ * ZELLIJ_SESSION_NAME and ZELLIJ_PANE_ID=<pane> splits exactly that pane (in
+ * whatever tab) and leaves every client's focus alone (zellij 0.45.1). When
+ * the target pane closed after the listing (or the env names another session)
+ * zellij still exits 0 and prints a pane id but opens nothing, so the claimed
+ * pane is looked up in the tab first. Falls back to `run --tab-id` when there
+ * is nothing to split or the split opened nothing.
+ */
+async function runInGrid(zs: string, panes: PaneDetail[], tabId: number, maxPerTab: number, args: string[]): Promise<ZjResult> {
+	const split = gridSplit(panes, tabId, maxPerTab);
+	if (split) {
+		const r = await zj(["-s", zs, "run", "--no-focus", "--direction", split.direction, ...args], {
+			ZELLIJ: "0",
+			ZELLIJ_SESSION_NAME: zs,
+			ZELLIJ_PANE_ID: String(split.paneId),
+		});
+		const claimed = r.stdout.trim();
+		for (let i = 0; r.code === 0 && i < 8; i++) {
+			await new Promise((ok) => setTimeout(ok, 400));
+			const now = await listPanesDetailed(zs);
+			if (now.some((p) => !p.is_plugin && `terminal_${p.id}` === claimed && p.tab_id === tabId)) return r;
+		}
+	}
+	return zj(["-s", zs, "run", "--tab-id", String(tabId), ...args]);
 }
 
 /** Next free "agents-N" tab name (tab names may carry a status-plugin suffix, e.g. "agents-2 ✋1"). */
@@ -434,7 +521,7 @@ async function waitNewPane(
 
 /**
  * Start `cmd` in a new close-on-exit pane named `name`: in the first tab with
- * room (pickTab), else in a new tab created *with the command* — so the tab
+ * room (pickTab; in it, runInGrid's 2 x 4 split), else in a new tab created *with the command* — so the tab
  * holds no stray default shell — and `--no-focus`, so no attached client is
  * switched to it (a plain new-tab switches them, zellij 0.45.1). zellij's exit
  * codes and printed ids lie, so the result is re-verified with list-panes.
@@ -452,7 +539,7 @@ export async function placePane(
 	const tabId = pickTab(tabs, before, maxPerTab);
 
 	if (tabId !== undefined) {
-		const r = await zj(["-s", zs, "run", "--tab-id", String(tabId), "-n", name, "--cwd", cwd, "-c", "--", ...cmd]);
+		const r = await runInGrid(zs, before, tabId, maxPerTab, ["-n", name, "--cwd", cwd, "-c", "--", ...cmd]);
 		const claimed = r.stdout.trim();
 		const pane = await waitNewPane(zs, tabId, known, (p) => `terminal_${p.id}` === claimed || p.title === name);
 		if (!pane) {

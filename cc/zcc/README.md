@@ -13,7 +13,8 @@ CC 没有 pi 那样的扩展钩子能接管「开会话」这一步，所以做�
 | 已有会话续起 | 同上。判据是 `~/.claude/daemon/roster.json` 里这个任务的活 worker 进程是新的（从没有到有，或 pid 变了）：`claude respawn`、停掉（`claude stop` / supervisor 闲置停）后又被拉起都算。用户自己在 shell pane 里 `claude attach <id>` 拉起的，这个 pane 的前台命令就是 attach，按下一行跳过。watcher 启动时在跑的 worker 是基线，不回头补；只补启动前 2 分钟内起来的 |
 | 往哪个 tab | 按位置找第一个「终端 pane 数 < `maxPanesPerTab`」的 tab：该 tab 的**所有**终端 pane 都算，平铺和浮动、不管谁开的（手动、zpi、zcc）；插件 pane 和被 in-place 替换而隐藏的 pane 不算。都满了开新 tab `cc-N`。规则和 zpi 相同 |
 | 有全屏 pane 的 tab | 当作已满、不往里塞：往 tab 里加 pane 会取消它的全屏 |
-| 焦点 | 不抢：`run --tab-id` 和 `new-tab --no-focus` 都不动任何客户端的焦点 |
+| tab 里放哪 | 按 2 行 × 4 列的网格切（`grid_split`，满 8 个 = 2×4）：选面积最大的平铺 pane（并列取上、再取左），按格子数算，宽 ≥ 高的 2 倍就往右切，否则跨两行就往下切。顺序 1 → 左右 2 个 → 2×2 → 上排到 4 → 下排到 4；关掉一个后它的空间并给邻居，下一个就切这个邻居，网格复原。规则和 zpi 的 `gridSplit` 相同，改要一起改 |
+| 焦点 | 不抢：定向切用 `run --no-focus --direction`，`new-tab --no-focus`、兜底的 `run --tab-id` 也都不动任何客户端的焦点 |
 | 用户在 agents view 里自己新建的会话 | 跳过（roster 里 `dispatch.source` 为 `spare`，用户正看着它） |
 | 已经有 pane 在显示它 | 跳过：有 `claude attach <它>` 的 pane，或 pane 标题（去掉开头状态字形）就是它的名字（agents view 正看着它）。zcc 登记过、但 pane 已经没了的（会话停了 attach 退出），当场核对后作废，不等下一轮回收 |
 | 会话停了 / 结束了 | `claude attach` 自己退出，pane 随之关掉 |
@@ -65,6 +66,9 @@ python3 cc/zcc/zcc.py watch           # watcher 本体（单例，cron 保活，
 ## 依据（zellij 0.45.1、Claude Code 2.1.332 上实测）
 
 - pane 里的命令拿的是 zellij **server** 的环境，不继承调用方；`run --tab-id` 往任意 tab、`new-tab --no-focus` 都不动客户端焦点，不带 `--no-focus` 的 `new-tab` 会把客户端切过去。
+- 不带方向的 `run`，zellij 切该 tab 里最大的 pane，且本配置关了 `auto_layout`：空 tab（280×71）连放 8 个得到 4 个 140×18 + 4 个 70×35，加上关 pane 后的残留，会退化成一整行细条（2026-12-07 出现过 15/25/10/220/10 列宽的一行）。
+- 指定切哪个 pane：带 `--tab-id` 时 zellij 切该 tab 的活动 pane、无视 `ZELLIJ_PANE_ID`；不带 `--tab-id`、环境设 `ZELLIJ=0`、`ZELLIJ_SESSION_NAME=<会话>`、`ZELLIJ_PANE_ID=<目标>` 再 `run --no-focus --direction right|down`，就精确切开目标 pane（在哪个 tab 都行），不动焦点。`--near-current-pane` 不能和 `--tab-id` 同用。
+- 上面这条在目标 pane 已关掉（或环境里的会话名和 `-s` 不一致）时静默失败：退出码 0、照样打印一个 `terminal_<id>`（还白耗一个 id），pane 不出现 → 定向切后用 `list-panes` 确认报出的 pane 在该 tab，3 秒内没出现就退回 `run --tab-id`。
 - 命令 pane 的标题钉成命令行，`rename-pane ""` 后才显示程序自己设的终端标题。
 - zellij CLI 退出码和打印的 pane id 不可靠，所以每次变更后都用 `list-panes` 复核。
 - 往有全屏 pane 的 tab 加 pane 会取消全屏；`toggle-fullscreen -p` 能恢复但会经过两次重排。
