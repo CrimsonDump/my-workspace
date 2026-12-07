@@ -18,19 +18,21 @@ CC 没有 pi 那样的扩展钩子能接管「开会话」这一步，所以做�
 | 用户在 agents view 里自己新建的会话 | 跳过（roster 里 `dispatch.source` 为 `spare`，用户正看着它） |
 | 已经有 pane 在显示它 | 跳过：有 `claude attach <它>` 的 pane，或 pane 标题（去掉开头状态字形）就是它的名字（agents view 正看着它）。zcc 登记过、但 pane 已经没了的（会话停了 attach 退出），当场核对后作废，不等下一轮回收 |
 | 会话停了 / 结束了 | `claude attach` 自己退出，pane 随之关掉 |
+| 按需关 pane（`close`） | 只在被叫时做：关掉所有 zellij 会话里正显示这个会话的 pane —— 前台是 `claude attach <它>` 的（谁开的都算），和标题就是它名字的 agents view（`claude agents`）。前台直接跑着它的 `claude`（不是后台会话）不关、只报出来：关了会话就没了。会话本身不动，照常在后台跑 |
 | 闲置回收 | 只回收 zcc 开的 pane：会话状态 idle 且没有客户端正看着这个 pane，连续超过 `idleTimeoutMinutes`（默认 60）就关 pane。名字以 `keepPrefix`（`keep-`）开头的不回收 |
 
 - 关 pane 只是断开查看端，**会话本身不动**：之后 Claude Code 自己的 supervisor 会把没人 attach 的闲置会话停掉（约 1 小时），对话保留，`claude attach <id>` 随时接回。
   反过来也要知道：attach 着的会话不会被 supervisor 停，这正是要回收 pane 的原因。
 - 标题：pane 命令先发一个 `✳ <会话名>` 的终端标题再 exec `claude attach`，并把 zellij 钉在命令 pane 上的命令行标题清掉——
   这样 zellij-claude-status（本仓 `zellij-claude-status/`）一类按标题认会话的插件能直接认出来（Claude 只在状态变化时才设标题，attach 到已经 idle 的会话不会马上有）。
-- 不管手动开的 pane，不管别的 zellij 会话，不会新建 zellij 会话（目标会话没在跑就跳过并记日志）。
+- watcher 不管手动开的 pane，不管别的 zellij 会话，不会新建 zellij 会话（目标会话没在跑就跳过并记日志）；只有手动 `close` 会去别的 zellij 会话里关显示这个会话的 pane。
 
 ## 命令
 
 ```bash
 python3 cc/zcc/zcc.py status          # watcher 在不在跑、配置、zcc 开着的 pane 及各自闲置多久
 python3 cc/zcc/zcc.py open <id|名字>   # 立刻给某个会话开 pane（--force 跳过来源 / 名字 / 已显示的检查）
+python3 cc/zcc/zcc.py close [<id|名字>] [--dry-run]  # 关掉显示某会话的 pane，会话照常在后台跑；不给参数 = 当前后台会话自己（$CLAUDE_JOB_DIR）
 python3 cc/zcc/zcc.py reap            # 立刻跑一轮闲置回收
 python3 cc/zcc/zcc.py watch           # watcher 本体（单例，cron 保活，一般不手动跑）
 ```

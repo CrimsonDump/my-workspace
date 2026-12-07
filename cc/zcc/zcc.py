@@ -654,6 +654,95 @@ def reap(cfg: dict) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
+# closing a session's panes on request (the session keeps running)
+# ---------------------------------------------------------------------------
+
+
+def live_zellij_sessions() -> list[str]:
+    r = zj(["list-sessions", "--no-formatting"])
+    return [line.split()[0] for line in r.stdout.splitlines() if line.split() and "EXITED" not in line]
+
+
+def _claude_index(toks: list[str]) -> int | None:
+    """Index of the Claude Code binary in a command line: `claude`, a path
+    ending in /claude, or a versioned binary under .../claude/versions/."""
+    for i, t in enumerate(toks):
+        if t == "claude" or t.endswith("/claude") or "/claude/versions/" in t:
+            return i
+    return None
+
+
+def viewer_kind(p: dict, short: str, names: set[str]) -> str | None:
+    """How a terminal pane shows this job, judged by its foreground process.
+
+    "attach"     -- `claude attach <job>`: closing it only detaches.
+    "agents"     -- an agents view whose title is the session's name: closing
+                    it ends the view; the session runs in the daemon.
+    "foreground" -- a plain `claude` titled with the session's name: closing
+                    that pane would end the session, so it is never closed.
+    None         -- the pane does not show this job.
+    """
+    toks = (p.get("pane_command") or p.get("terminal_command") or "").split()
+    i = _claude_index(toks)
+    if i is None:
+        return None
+    rest = toks[i + 1 :]
+    if "attach" in rest:
+        last = len(rest) - 1 - rest[::-1].index("attach")
+        target = " ".join(rest[last + 1 :])
+        if target and (target == short or target in names or target.startswith(short)):
+            return "attach"
+        return None
+    if title_name(p.get("title", "")) not in names:
+        return None
+    return "agents" if "agents" in rest else "foreground"
+
+
+def close_viewers(cfg: dict, short: str, dry_run: bool = False) -> tuple[list[str], list[str]]:
+    """Close every zellij pane that shows this job, in every live zellij
+    session.  Returns (closed, notes).  The session itself is not touched."""
+    st = job_state(short) or {}
+    names = {short}
+    if st.get("name"):
+        names.add(st["name"])
+    live = sessions_by_job().get(short)
+    if live and live.get("name"):
+        names.add(live["name"])
+    closed: list[str] = []
+    notes: list[str] = []
+    gone: set[tuple[str, str]] = set()
+    for zs in live_zellij_sessions():
+        for p in terminal_panes(list_panes(zs)):
+            kind = viewer_kind(p, short, names)
+            if kind is None:
+                continue
+            ref = pane_ref(p)
+            where = f"{zs} {ref} (tab {p.get('tab_name') or p.get('tab_id')})"
+            if kind == "foreground":
+                notes.append(f"{where}: runs the session in the foreground; closing it would end the session, left open")
+                continue
+            if dry_run:
+                closed.append(f"{where}: {kind} viewer, would close")
+                continue
+            zj(["-s", zs, "action", "close-pane", "-p", ref])
+            if any(pane_ref(q) == ref for q in terminal_panes(list_panes(zs))):
+                notes.append(f"{where}: close-pane failed, pane still there")
+                continue
+            closed.append(f"{where}: {kind} viewer closed")
+            gone.add((zs, ref))
+    if gone:
+        entries = load_registry()
+        now = time.time()
+        for e in entries:
+            if e.get("job") == short and not e.get("closedAt"):
+                if ((e.get("zellijSession") or cfg["zellijSession"]), e.get("paneId")) in gone:
+                    e["closedAt"] = now
+                    e["closedReason"] = "closed on request"
+        save_registry(entries)
+    return closed, notes
+
+
+# ---------------------------------------------------------------------------
 # commands
 # ---------------------------------------------------------------------------
 
@@ -759,6 +848,30 @@ def cmd_open(args) -> int:
     return 0 if verdict.startswith(("opened", "skip")) else 1
 
 
+def cmd_close(args) -> int:
+    ref = args.job
+    if not ref:
+        job_dir = os.environ.get("CLAUDE_JOB_DIR") or ""
+        ref = Path(job_dir).name if job_dir else ""
+        if not ref:
+            print("no job given and $CLAUDE_JOB_DIR is unset (not inside a background session)", file=sys.stderr)
+            return 1
+    short = resolve_job(ref)
+    if short is None:
+        print(f"no unique job matches {ref!r}", file=sys.stderr)
+        return 1
+    closed, notes = close_viewers(load_config(), short, dry_run=args.dry_run)
+    for line in closed + notes:
+        if not args.dry_run:
+            log(f"{short}: {line} (manual close)")
+        print(line)
+    if not closed and not notes:
+        print(f"no pane shows {short}")
+    if not args.dry_run:
+        print(f"{short} keeps running in the background; `claude attach {short}` shows it again")
+    return 1 if any("failed" in n for n in notes) else 0
+
+
 def cmd_reap(_args) -> int:
     actions = reap(load_config())
     for a in actions:
@@ -811,6 +924,13 @@ def main() -> int:
     p.add_argument("job")
     p.add_argument("--force", action="store_true", help="skip the source/name/already-shown checks")
     p.set_defaults(fn=cmd_open)
+    p = sub.add_parser(
+        "close",
+        help="close the panes showing a job (attach panes, agents views on it); the session keeps running",
+    )
+    p.add_argument("job", nargs="?", help="id, id prefix or name; default: this background session ($CLAUDE_JOB_DIR)")
+    p.add_argument("--dry-run", action="store_true", help="only list the panes that would be closed")
+    p.set_defaults(fn=cmd_close)
     sub.add_parser("reap", help="run one idle-reap pass now").set_defaults(fn=cmd_reap)
     sub.add_parser("status", help="watcher state and open zcc panes").set_defaults(fn=cmd_status)
     args = ap.parse_args()
