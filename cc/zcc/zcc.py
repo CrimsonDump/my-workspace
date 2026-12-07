@@ -20,6 +20,10 @@ Claude Code counterpart of zpi's auto-pane behaviour (pi/extensions/zpi):
     dispatch.source "spare" — the user is already looking at it), and jobs
     some pane already shows (a `claude attach` client or a pane whose title
     carries the session name).
+  * `zcc.py close [job]` closes the panes showing a job (its `claude attach`
+    panes, agents views on it) and leaves the session running; the job is
+    remembered so a later wake-up does not bring a pane back, until
+    `zcc.py open <job>`.
   * Idle reaping: only panes zcc opened are reaped, after idleTimeoutMinutes
     without activity (session status not idle, or a client viewing the pane).
     Names starting with keepPrefix are exempt.  Closing the pane only
@@ -65,6 +69,7 @@ SESSIONS_DIR = CLAUDE_DIR / "sessions"
 STATE_DIR = Path(os.environ.get("ZCC_HOME") or CLAUDE_DIR / "zcc")
 CONFIG_PATH = STATE_DIR / "config.json"
 REGISTRY_PATH = STATE_DIR / "registry.json"
+CLOSED_PATH = STATE_DIR / "closed.json"  # jobs whose panes were closed on request
 LOG_PATH = STATE_DIR / "zcc.log"
 LOCK_PATH = STATE_DIR / "watch.lock"
 
@@ -577,6 +582,8 @@ def consider(cfg: dict, short: str, first_seen: float, force: bool = False) -> s
         pat = cfg.get("skipNamePattern") or ""
         if pat and re.search(pat, name):
             return "skip: name matches skipNamePattern"
+    if not force and short in closed_on_request():
+        return f"skip: panes closed on request (zcc.py open {short} shows it again)"
     if zcc_pane_up(cfg, short):
         return "skip: already has a zcc pane"
     zs = cfg["zellijSession"]
@@ -696,6 +703,22 @@ def viewer_kind(p: dict, short: str, names: set[str]) -> str | None:
     if title_name(p.get("title", "")) not in names:
         return None
     return "agents" if "agents" in rest else "foreground"
+
+
+def closed_on_request() -> dict[str, float]:
+    """job -> when its panes were closed on request (entries expire after 7 days)."""
+    r = read_json(CLOSED_PATH)
+    week_ago = time.time() - 7 * 86400
+    return {k: v for k, v in r.items() if isinstance(v, (int, float)) and v > week_ago} if isinstance(r, dict) else {}
+
+
+def set_closed_on_request(short: str, closed: bool) -> None:
+    marks = closed_on_request()
+    if closed:
+        marks[short] = time.time()
+    else:
+        marks.pop(short, None)
+    write_json_atomic(CLOSED_PATH, marks)
 
 
 def close_viewers(cfg: dict, short: str, dry_run: bool = False) -> tuple[list[str], list[str]]:
@@ -842,6 +865,7 @@ def cmd_open(args) -> int:
     if short is None:
         print(f"no unique job matches {args.job!r}", file=sys.stderr)
         return 1
+    set_closed_on_request(short, False)  # asking for a pane lifts an earlier `close`
     verdict = consider(load_config(), short, 0.0, force=args.force)
     log(f"{short}: {verdict} (manual)")
     print(verdict)
@@ -861,6 +885,8 @@ def cmd_close(args) -> int:
         print(f"no unique job matches {ref!r}", file=sys.stderr)
         return 1
     closed, notes = close_viewers(load_config(), short, dry_run=args.dry_run)
+    if not args.dry_run:
+        set_closed_on_request(short, True)
     for line in closed + notes:
         if not args.dry_run:
             log(f"{short}: {line} (manual close)")
@@ -868,7 +894,8 @@ def cmd_close(args) -> int:
     if not closed and not notes:
         print(f"no pane shows {short}")
     if not args.dry_run:
-        print(f"{short} keeps running in the background; `claude attach {short}` shows it again")
+        print(f"{short} keeps running in the background and gets no new zcc pane when woken; "
+              f"`claude attach {short}` or `zcc.py open {short}` shows it again")
     return 1 if any("failed" in n for n in notes) else 0
 
 

@@ -16,9 +16,10 @@ CC 没有 pi 那样的扩展钩子能接管「开会话」这一步，所以做�
 | tab 里放哪 | 按 2 行 × 4 列的网格切（`grid_split`，满 8 个 = 2×4）：选面积最大的平铺 pane（并列取上、再取左），按格子数算，宽 ≥ 高的 2 倍就往右切，否则跨两行就往下切。顺序 1 → 左右 2 个 → 2×2 → 上排到 4 → 下排到 4；关掉一个后它的空间并给邻居，下一个就切这个邻居，网格复原。规则和 zpi 的 `gridSplit` 相同，改要一起改 |
 | 焦点 | 不抢：定向切用 `run --no-focus --direction`，`new-tab --no-focus`、兜底的 `run --tab-id` 也都不动任何客户端的焦点 |
 | 用户在 agents view 里自己新建的会话 | 跳过（roster 里 `dispatch.source` 为 `spare`，用户正看着它） |
+| 被 `close` 关过 pane 的 | 跳过，直到手动 `open`（见下面「按需关 pane」） |
 | 已经有 pane 在显示它 | 跳过：有 `claude attach <它>` 的 pane，或 pane 标题（去掉开头状态字形）就是它的名字（agents view 正看着它）。zcc 登记过、但 pane 已经没了的（会话停了 attach 退出），当场核对后作废，不等下一轮回收 |
 | 会话停了 / 结束了 | `claude attach` 自己退出，pane 随之关掉 |
-| 按需关 pane（`close`） | 只在被叫时做：关掉所有 zellij 会话里正显示这个会话的 pane —— 前台是 `claude attach <它>` 的（谁开的都算），和标题就是它名字的 agents view（`claude agents`）。前台直接跑着它的 `claude`（不是后台会话）不关、只报出来：关了会话就没了。会话本身不动，照常在后台跑 |
+| 按需关 pane（`close`） | 只在被叫时做：关掉所有 zellij 会话里正显示这个会话的 pane —— 前台是 `claude attach <它>` 的（谁开的都算），和标题就是它名字的 agents view（`claude agents`）。前台直接跑着它的 `claude`（不是后台会话）不关、只报出来：关了会话就没了。会话本身不动，照常在后台跑。记下这个会话（`~/.claude/zcc/closed.json`，7 天过期）：之后它被 respawn / 叫醒也不再补开 pane，直到手动 `zcc.py open <它>` |
 | 闲置回收 | 只回收 zcc 开的 pane：会话状态 idle 且没有客户端正看着这个 pane，连续超过 `idleTimeoutMinutes`（默认 60）就关 pane。名字以 `keepPrefix`（`keep-`）开头的不回收 |
 
 - 关 pane 只是断开查看端，**会话本身不动**：之后 Claude Code 自己的 supervisor 会把没人 attach 的闲置会话停掉（约 1 小时），对话保留，`claude attach <id>` 随时接回。
