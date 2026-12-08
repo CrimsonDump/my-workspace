@@ -837,8 +837,15 @@ async function tidy(cfg: ZpiConfig): Promise<string> {
 	const active = entries.filter((e) => !e.closedAt);
 	const activeIds = new Set(active.map((e) => e.paneId));
 	const detailed = countedPanes(await listPanesDetailed(zs));
+	// Group by the tab each pane is in now, not the one recorded at spawn: a pane
+	// can be moved to another tab afterwards (zellij's break_panes_to_* plugin
+	// calls), and stack-panes on a stale group would pull it across tabs. The
+	// corrected tabId is saved with the registry below.
+	const liveTab = new Map(detailed.map((p) => [`terminal_${p.id}`, p.tab_id]));
 	const byTab = new Map<number, ZpiEntry[]>();
 	for (const e of active) {
+		const t = liveTab.get(e.paneId);
+		if (t !== undefined) e.tabId = t;
 		const list = byTab.get(e.tabId) ?? [];
 		list.push(e);
 		byTab.set(e.tabId, list);
