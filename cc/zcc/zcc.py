@@ -72,6 +72,10 @@ REGISTRY_PATH = STATE_DIR / "registry.json"
 CLOSED_PATH = STATE_DIR / "closed.json"  # jobs whose panes were closed on request
 LOG_PATH = STATE_DIR / "zcc.log"
 LOCK_PATH = STATE_DIR / "watch.lock"
+# Serializes pane placement (list panes -> pick tab -> run -> pane visible) with
+# zpi's placePane (pi/extensions/zpi/index.ts, PLACE_LOCK) and the pi job runner:
+# same file in all of them, change it together.
+PLACE_LOCK = HOME / ".pi" / "agent" / "zpi" / "place.lock"
 
 DEFAULT_CONFIG = {
     "enabled": True,
@@ -502,17 +506,8 @@ def run_in_grid(zs: str, panes: list[dict], tab_id: int, max_per_tab: int, args:
     return zj(["-s", zs, "run", "--tab-id", str(tab_id), *args])
 
 
-def open_pane(cfg: dict, short: str, st: dict) -> dict:
-    """Open `claude attach <short>` in the zellij session; returns the registry entry."""
-    zs = cfg["zellijSession"]
-    if not session_alive(zs):
-        raise RuntimeError(f'zellij session "{zs}" is not running')
-    cwd = st.get("cwd") or str(HOME)
-    if not os.path.isdir(cwd):
-        cwd = str(HOME)
-    live = sessions_by_job().get(short) or {}
-    cmd = attach_cmd(short, live.get("name") or st.get("name") or short)
-
+def _place_attach_pane(cfg: dict, zs: str, short: str, cwd: str, cmd: list[str]) -> tuple[dict, int]:
+    """open_pane's placement part (call it holding PLACE_LOCK): (pane, tab id)."""
     panes = list_panes(zs)
     known = {pane_ref(p) for p in terminal_panes(panes)}
     tabs = list_tabs(zs)
@@ -544,6 +539,29 @@ def open_pane(cfg: dict, short: str, st: dict) -> dict:
         pane = _find_new_pane(zs, tab_id, short, "", known)
     if pane is None:
         raise RuntimeError("pane did not appear")
+    return pane, tab_id
+
+
+def open_pane(cfg: dict, short: str, st: dict) -> dict:
+    """Open `claude attach <short>` in the zellij session; returns the registry entry."""
+    zs = cfg["zellijSession"]
+    if not session_alive(zs):
+        raise RuntimeError(f'zellij session "{zs}" is not running')
+    cwd = st.get("cwd") or str(HOME)
+    if not os.path.isdir(cwd):
+        cwd = str(HOME)
+    live = sessions_by_job().get(short) or {}
+    cmd = attach_cmd(short, live.get("name") or st.get("name") or short)
+
+    PLACE_LOCK.parent.mkdir(parents=True, exist_ok=True)
+    with PLACE_LOCK.open("a") as place_lock:
+        # zpi / the pi job runner may be placing panes right now: without the lock
+        # both read the same pane list and overfill the same tab
+        fcntl.flock(place_lock, fcntl.LOCK_EX)
+        try:
+            pane, tab_id = _place_attach_pane(cfg, zs, short, cwd, cmd)
+        finally:
+            fcntl.flock(place_lock, fcntl.LOCK_UN)
 
     ref = pane_ref(pane)
     # Unpin the command-line title so Claude's own title (and the status

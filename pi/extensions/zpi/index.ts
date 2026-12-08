@@ -520,13 +520,66 @@ async function waitNewPane(
 }
 
 /**
+ * Lock file serializing pane placement (list panes -> pick tab -> run -> pane
+ * visible) across processes. Shared with cc/zcc's open_pane and the job runner
+ * job runner: change the path in all of them together.
+ */
+export const PLACE_LOCK = path.join(os.homedir(), ".pi", "agent", "zpi", "place.lock");
+
+/**
+ * Run `fn` holding PLACE_LOCK. Without it, parallel placements (one pi firing
+ * several zpi_open calls at once, or several processes) all read the same pane
+ * list and pile into the same tab past maxPanesPerTab (8 at once went into a
+ * tab already holding 5), and zellij's printed pane ids get crossed, so one
+ * agent was started twice and another not at all. The lock is flock(2), held
+ * by a `flock` child that exits, releasing it, when its stdin closes: when we
+ * are done or when this process dies. If it cannot be had within 120 s (or
+ * there is no flock(1)) the placement goes ahead unlocked rather than hang.
+ */
+async function withPlaceLock<T>(fn: () => Promise<T>): Promise<T> {
+	let holder: ChildProcess | undefined;
+	try {
+		fs.mkdirSync(path.dirname(PLACE_LOCK), { recursive: true });
+		const h = spawn("flock", ["-x", "-w", "120", PLACE_LOCK, "sh", "-c", "echo locked; read x"], {
+			stdio: ["pipe", "pipe", "ignore"],
+		});
+		holder = h;
+		await new Promise<void>((resolve) => {
+			h.stdout?.on("data", (d) => {
+				if (String(d).includes("locked")) resolve();
+			});
+			h.on("error", () => resolve());
+			h.on("exit", () => resolve());
+		});
+	} catch {
+		// go on unlocked
+	}
+	try {
+		return await fn();
+	} finally {
+		holder?.stdin?.end();
+	}
+}
+
+/**
  * Start `cmd` in a new close-on-exit pane named `name`: in the first tab with
  * room (pickTab; in it, runInGrid's 2 x 4 split), else in a new tab created *with the command* — so the tab
  * holds no stray default shell — and `--no-focus`, so no attached client is
  * switched to it (a plain new-tab switches them, zellij 0.45.1). zellij's exit
  * codes and printed ids lie, so the result is re-verified with list-panes.
+ * Serialized across processes by PLACE_LOCK (withPlaceLock).
  */
-export async function placePane(
+export function placePane(
+	zs: string,
+	maxPerTab: number,
+	name: string,
+	cwd: string,
+	cmd: string[],
+): Promise<{ paneId: string; tabId: number }> {
+	return withPlaceLock(() => placePaneUnlocked(zs, maxPerTab, name, cwd, cmd));
+}
+
+async function placePaneUnlocked(
 	zs: string,
 	maxPerTab: number,
 	name: string,

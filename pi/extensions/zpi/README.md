@@ -63,6 +63,7 @@
 
 - 消息按"单行按键注入"实现：换行会被折叠为 `⏎`，长内容请写文件后在消息里引用路径
 - 注入会写进目标编辑器当前内容：如果父会话编辑器里有未发送的半截草稿，回报消息会和它拼在一起提交（上面 "j[zpi完成]…" 就是这个现象）——等待回报时别留草稿
+- 放 pane 跨进程串行：`placePane` 整段（列 pane → 选 tab → run → 等 pane 出现）持 `~/.pi/agent/zpi/place.lock` 的 flock，zcc 和其他按同一规则放 pane 的工具共用这把锁。不加锁时一个 pi 并行开多个子代理，每个都读到同一份 pane 列表、一起挤进同一个 tab（实测 5 + 10 = 15），zellij 报回的 pane id 还会串（同一子代理起两份、另一个没起来却报成功）
 - 多个编排会话共用 registry，atomic write 防损坏；watchdog 可能并发，重复关闭会被复核拦下
 - zellij 会话被 kill 后 pane id 全变：registry 在每次 watchdog tick 时对账自愈；
   子 pi 会话用固定 `--session-id`，随时可恢复
