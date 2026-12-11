@@ -36,9 +36,13 @@ zellij 0.45.1 facts this relies on (verified on this machine):
   * `run --tab-id` into any tab and `new-tab --no-focus` leave every
     client's focus alone; a plain `new-tab` switches clients to the new tab.
   * Adding a pane to a tab cancels that tab's fullscreen pane.
-  * A command pane's title is pinned to its command line; renaming it to ""
-    lets the program's own terminal title (Claude's "<glyph> <name>") show,
-    which is what zellij-claude-status keys on.
+  * A command pane opened without a target pane (`run --tab-id`, plain
+    `run`, `new-tab -- cmd`) gets its command line as its pane *name*, which
+    hides every OSC title; one split off a given pane (`run --direction`
+    under ZELLIJ_PANE_ID) does not.  Renaming it to "" lets the program's
+    own terminal title (Claude's "<glyph> <name>") show, which is what
+    zellij-claude-status keys on.  `zcc.py open <job> --tab here|<id>` is
+    the way to put a pane in a given tab: don't hand-roll `zellij run`.
   * CLI exit codes and printed pane ids are unreliable -> every mutation is
     re-verified with `list-panes`.
   * When the attached session stops, `claude attach` exits and the
@@ -506,10 +510,22 @@ def run_in_grid(zs: str, panes: list[dict], tab_id: int, max_per_tab: int, args:
     return zj(["-s", zs, "run", "--tab-id", str(tab_id), *args])
 
 
-def _place_attach_pane(cfg: dict, zs: str, short: str, cwd: str, cmd: list[str]) -> tuple[dict, int]:
-    """open_pane's placement part (call it holding PLACE_LOCK): (pane, tab id)."""
+def _place_attach_pane(
+    cfg: dict, zs: str, short: str, cwd: str, cmd: list[str], want_tab: int | None = None
+) -> tuple[dict, int]:
+    """open_pane's placement part (call it holding PLACE_LOCK): (pane, tab id).
+
+    want_tab: a tab the caller named (`open --tab`): the pane goes there even
+    when the tab is full or has a fullscreen pane, and never into a new tab.
+    """
     panes = list_panes(zs)
     known = {pane_ref(p) for p in terminal_panes(panes)}
+    if want_tab is not None:
+        r = run_in_grid(zs, panes, want_tab, int(cfg["maxPanesPerTab"]), ["-c", "--cwd", cwd, "--", *cmd])
+        pane = _find_new_pane(zs, want_tab, short, r.stdout.strip(), known)
+        if pane is None:
+            raise RuntimeError(f"run into tab {want_tab} did not produce a pane ({r.stderr.strip() or 'no stderr'})")
+        return pane, want_tab
     tabs = list_tabs(zs)
     target = pick_tab(tabs, panes, int(cfg["maxPanesPerTab"]))
 
@@ -542,7 +558,7 @@ def _place_attach_pane(cfg: dict, zs: str, short: str, cwd: str, cmd: list[str])
     return pane, tab_id
 
 
-def open_pane(cfg: dict, short: str, st: dict) -> dict:
+def open_pane(cfg: dict, short: str, st: dict, want_tab: int | None = None) -> dict:
     """Open `claude attach <short>` in the zellij session; returns the registry entry."""
     zs = cfg["zellijSession"]
     if not session_alive(zs):
@@ -559,13 +575,18 @@ def open_pane(cfg: dict, short: str, st: dict) -> dict:
         # both read the same pane list and overfill the same tab
         fcntl.flock(place_lock, fcntl.LOCK_EX)
         try:
-            pane, tab_id = _place_attach_pane(cfg, zs, short, cwd, cmd)
+            pane, tab_id = _place_attach_pane(cfg, zs, short, cwd, cmd, want_tab)
         finally:
             fcntl.flock(place_lock, fcntl.LOCK_UN)
 
     ref = pane_ref(pane)
     # Unpin the command-line title so Claude's own title (and the status
-    # plugin's emoji) shows through.
+    # plugin's emoji) shows through.  Needed whenever the pane came from
+    # `run --tab-id` / `new-tab` (zellij 0.45.1 stores the command line as the
+    # pane's *name*, which hides every OSC title); a pane split off a given
+    # pane (`run --direction` under ZELLIJ_PANE_ID) is not pinned, and there
+    # this is a no-op.  A hand-rolled `zellij run` of attach_cmd that skips
+    # this step keeps a command-line title the status plugin cannot match.
     zj(["-s", zs, "action", "rename-pane", "-p", ref, ""])
     now = time.time()
     return {
@@ -878,12 +899,81 @@ def resolve_job(ref: str) -> str | None:
     return hits[0] if len(hits) == 1 else None
 
 
+def resolve_tab(zs: str, ref: str) -> int:
+    """`--tab` value -> tab id.  'here': the tab the attached client is looking
+    at (where its focused pane is); an error when clients look at different
+    tabs or none is attached.  Otherwise a tab id as `list-tabs` prints it."""
+    tabs = list_tabs(zs)
+    if ref == "here":
+        by_ref = {pane_ref(p): p.get("tab_id") for p in terminal_panes(list_panes(zs))}
+        seen = {by_ref[r] for r in viewed_panes(zs) if by_ref.get(r) is not None}
+        if len(seen) != 1:
+            raise RuntimeError(
+                f"--tab here: clients of {zs} look at tabs {sorted(seen) or 'none'}; give a tab id "
+                f"({', '.join(f'{t[0]}={t[2]}' for t in tabs)})"
+            )
+        return seen.pop()
+    try:
+        tab_id = int(ref)
+    except ValueError:
+        raise RuntimeError(f"--tab takes a tab id or 'here', not {ref!r}")
+    if tab_id not in {t[0] for t in tabs}:
+        raise RuntimeError(f"no tab with id {tab_id} in {zs} ({', '.join(f'{t[0]}={t[2]}' for t in tabs)})")
+    return tab_id
+
+
+def open_in_tab(cfg: dict, short: str, tab_ref: str) -> str:
+    """`open --tab`: show the job in that tab, then close the panes zcc opened
+    for it in other tabs (a move).  Other panes showing it (an agents view,
+    a hand-opened attach) are left alone."""
+    zs = cfg["zellijSession"]
+    if not session_alive(zs):
+        raise RuntimeError(f'zellij session "{zs}" is not running')
+    st = job_state(short)
+    if st is None:
+        raise RuntimeError(f"{short}: no state.json")
+    tab_id = resolve_tab(zs, tab_ref)
+    names = {short}
+    for n in (st.get("name"), (sessions_by_job().get(short) or {}).get("name")):
+        if n:
+            names.add(n)
+    here = displaying_pane([p for p in list_panes(zs) if p.get("tab_id") == tab_id], short, names)
+    if here is not None:
+        return f"skip: already shown in {pane_ref(here)} (tab {tab_id})"
+    entry = open_pane(cfg, short, st, want_tab=tab_id)
+    entries = load_registry()
+    moved = []
+    live = {pane_ref(p): p for p in terminal_panes(list_panes(zs))}
+    for e in entries:
+        if e.get("job") != short or e.get("closedAt") or (e.get("zellijSession") or zs) != zs:
+            continue
+        p = live.get(e["paneId"])
+        if p is None or p.get("tab_id") == tab_id or f"attach {short}" not in (p.get("terminal_command") or ""):
+            continue
+        zj(["-s", zs, "action", "close-pane", "-p", e["paneId"]])
+        e["closedAt"] = time.time()
+        e["closedReason"] = f"moved to tab {tab_id}"
+        moved.append(e["paneId"])
+    entries.append(entry)
+    save_registry(entries)
+    tail = f"; closed zcc's {', '.join(moved)} in other tabs" if moved else ""
+    return f"opened {entry['paneId']} in tab {tab_id} of {zs} ({st.get('name') or short}){tail}"
+
+
 def cmd_open(args) -> int:
     short = resolve_job(args.job)
     if short is None:
         print(f"no unique job matches {args.job!r}", file=sys.stderr)
         return 1
     set_closed_on_request(short, False)  # asking for a pane lifts an earlier `close`
+    if args.tab is not None:
+        try:
+            verdict = open_in_tab(load_config(), short, args.tab)
+        except RuntimeError as e:
+            verdict = f"failed: {e}"
+        log(f"{short}: {verdict} (manual --tab {args.tab})")
+        print(verdict)
+        return 0 if verdict.startswith(("opened", "skip")) else 1
     verdict = consider(load_config(), short, 0.0, force=args.force)
     log(f"{short}: {verdict} (manual)")
     print(verdict)
@@ -968,6 +1058,12 @@ def main() -> int:
     p = sub.add_parser("open", help="open a pane for a job now (id, id prefix or name)")
     p.add_argument("job")
     p.add_argument("--force", action="store_true", help="skip the source/name/already-shown checks")
+    p.add_argument(
+        "--tab",
+        metavar="ID|here",
+        help="put the pane in this tab ('here' = the tab the attached client is looking at), "
+        "even if it is full; zcc's panes for the job in other tabs are closed (a move)",
+    )
     p.set_defaults(fn=cmd_open)
     p = sub.add_parser(
         "close",
