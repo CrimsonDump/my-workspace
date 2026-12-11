@@ -291,3 +291,8 @@ main 会话的 zellij server CPU：装插件前 7%，第二版装上后 5%（各
   怀疑方向：插件和滞后的 TabUpdate 来回拉锯，把 server 的插件通道灌满了。没有证据。
 - （已解决，10-28）插件加载之前会话里就关过 tab 时 index 对不上、只能停用 tab 改名：改按 `tab_id` 改名后不存在了，e2e 场景 2 现在验证的是照样改对。
 - `parkedJobId` 的含义是推断（第 2 节）。
+- **12-11 撞见一个过时的第二个实例，原因没查清**：`claude-status-dump` 回了两行。其中一个的 pane / tab 表停在 12-10 07:11 前后（还列着已关掉的 tab id 2 和十几个早没了的 pane），
+  却照样每秒跑探测、按旧表改 tab 名，和正常实例来回拉锯：tab 名每秒在两套计数间跳，zellij.log 每秒一条 `Failed to find tab with ID: 2`（约 27 小时累计 9.9 万条）。
+  `scripts/reload.sh main` 停掉全部实例、再拉起一个新的之后恢复：dump 只剩一行，tab 名 10 次采样不变，报错停在 reload 那一刻。
+  没查清的：它为什么收不到 PaneUpdate / TabUpdate，旧的是 `load_plugins` 那个还是 pipe 拉起的那个（list-panes 里 suppressed 的插件 pane）。
+  再看到 dump 回不止一行、或 tab 名每秒在两个值之间跳，先 `reload.sh`。
