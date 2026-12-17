@@ -4,12 +4,16 @@
  * - 压缩这一轮就是主对话的下一轮：当前的完整上下文，末尾多一条「写 Summary」的用户消息。
  *   记下主对话最近一次请求当基准，系统提示、工具、思考强度、缓存键照抄它；消息由 pi-ai 按当前上下文现拼，
  *   前面和基准逐条一致才发（服务端前缀缓存接得上），多出来的（最后一次回复、工具结果）按正常格式接在后面。
- * - 用户原话由程序逐字附在 Summary 后面（跨多次压缩累积）；模型照 prompt.md 写 Summary，程序不检查内容；没跑成（没输出、被截断、调了工具）重试一次。
+ * - 这一轮和普通一轮一样能用 read / bash / edit / write：调了就执行、结果接回去再发，直到模型只输出文字，那段文字就是 Summary。
+ *   要不要动文件、写什么全由 prompt.md 说，程序不检查；没输出或被截断就接着提醒，最多 2 次。
+ *   这一轮不写进会话；调过的工具记在压缩记录的 details.xbjCompact.tools，改过文件会弹提示。
+ *   注意：这一轮的工具调用不经过别的扩展的 tool_call / tool_result 钩子，扩展注册的工具也用不了。
+ * - 用户原话由程序逐字附在 Summary 后面（跨多次压缩累积）。
  * - Summary 开头由程序附接手须知：先重读本会话改过的文档、否决过的不选回去、冲突以文件 / 原话为准。
- * - 发不成（还没记下请求、上下文超窗、换过模型、上下文和基准对不上、两次都没跑成）就让 pi 默认压缩写正文，
+ * - 发不成（还没记下请求、上下文超窗、换过模型、上下文和基准对不上、提醒后仍没跑成）就让 pi 默认压缩写正文，
  *   须知、原话、文件清单照样附上，并提示原因；pi 默认压缩也失败就完全交回 pi。
  * - 自动压缩连续失败 stopAfterFailures 次就停下这一轮（防止失败后照常干活、再触发压缩的循环）
- * - 排查用：环境变量 XBJ_COMPACT_DUMP=<目录> 时，把压缩那一轮实际发出的请求体存成 compact-<时间>.json
+ * - 排查用：环境变量 XBJ_COMPACT_DUMP=<目录> 时，把压缩那一轮实际发出的每个请求体存成 compact-<时间>.json
  *   （主对话的请求 what-model-sees 会记，压缩这一轮它看不到）
  *
  * 配置（settings.json 顶层 "xbjCompact"，默认关）：
@@ -23,24 +27,35 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { compact, convertToLlm } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { runToolCall } from "@earendil-works/pi-agent-core";
+import { retryAssistantCall } from "@earendil-works/pi-ai";
+import {
+	compact,
+	convertToLlm,
+	createBashToolDefinition,
+	createEditToolDefinition,
+	createReadToolDefinition,
+	createWriteToolDefinition,
+} from "@earendil-works/pi-coding-agent";
 import {
 	type AppendixInput,
-	type CallModel,
+	type TurnDriver,
 	type WireApi,
+	addTurnFiles,
 	assembleFallback,
 	buildForkBody,
 	collectUserTexts,
 	findPreviousDetails,
+	finishSummary,
 	isCapturablePayload,
 	loadConfig,
 	mergeFileOps,
 	newMessagesSince,
 	prepareAppendix,
-	prepareRequest,
-	runCheckpoint,
+	runSummaryTurn,
 	splitCheckpoint,
+	summaryInstruction,
 	wireApi,
 } from "./core.ts";
 
@@ -80,13 +95,17 @@ function loadPromptTemplate(): { text?: string; error?: string } {
 	}
 }
 
-function replyOf(msg: { content: Array<{ type: string; text?: string }>; usage?: unknown; stopReason?: string; errorMessage?: string }) {
-	const text = msg.content
-		.filter((c) => c.type === "text")
-		.map((c) => c.text ?? "")
-		.join("\n");
-	const toolCalls = msg.content.filter((c) => c.type === "toolCall").length;
-	return { text, usage: msg.usage as Record<string, unknown>, stopReason: msg.stopReason, errorMessage: msg.errorMessage, toolCalls };
+/** 这一轮能用的工具：pi 自带的四个，主对话里关掉的不给 */
+function turnTools(ctx: ExtensionContext, active: string[], shell: { shellPath?: string; commandPrefix?: string }) {
+	const defs = [
+		createReadToolDefinition(ctx.cwd),
+		createBashToolDefinition(ctx.cwd, shell),
+		createEditToolDefinition(ctx.cwd),
+		createWriteToolDefinition(ctx.cwd),
+	] as unknown as Array<{ name: string; execute: (...args: unknown[]) => unknown }>;
+	return defs
+		.filter((d) => active.includes(d.name))
+		.map((d) => ({ ...d, execute: (id: unknown, args: unknown, signal: unknown, onUpdate: unknown) => d.execute(id, args, signal, onUpdate, ctx) }));
 }
 
 export default function (pi: ExtensionAPI): void {
@@ -124,7 +143,7 @@ export default function (pi: ExtensionAPI): void {
 		const id = ctx.sessionManager.getSessionId();
 
 		const prev = findPreviousDetails(branchEntries as unknown as Array<Record<string, unknown>>);
-		const input: AppendixInput = {
+		let input: AppendixInput = {
 			...collectUserTexts(
 				[...preparation.messagesToSummarize, ...preparation.turnPrefixMessages],
 				preparation.previousSummary,
@@ -137,12 +156,18 @@ export default function (pi: ExtensionAPI): void {
 			cwd: ctx.cwd,
 		};
 
+		const settings = pi.getSettings() as {
+			retry?: { enabled?: boolean; maxRetries?: number; baseDelayMs?: number };
+			shellPath?: string;
+			shellCommandPrefix?: string;
+		};
+		const retry = { enabled: settings.retry?.enabled ?? true, maxRetries: settings.retry?.maxRetries ?? 3, baseDelayMs: settings.retry?.baseDelayMs ?? 2000 };
+
 		/** 分叉没成：正文让 pi 默认压缩写，须知、原话、清单照样附上。返回 undefined = 完全交回 pi */
 		const fallback = async (why: string, level: "info" | "warning") => {
 			if (signal.aborted) return;
 			ctx.ui.notify(`xbj-compact：${why}，正文改由 pi 默认压缩写`, level);
 			const old = splitCheckpoint(preparation.previousSummary);
-			const retry = (pi.getSettings() as { retry?: { enabled?: boolean; maxRetries?: number; baseDelayMs?: number } }).retry;
 			inFlight.add(id);
 			try {
 				const r = await compact(
@@ -156,7 +181,7 @@ export default function (pi: ExtensionAPI): void {
 					pi.getThinkingLevel(),
 					(m, c, o) => ctx.modelRegistry.streamSimple(m, c, o),
 					undefined,
-					{ enabled: retry?.enabled ?? true, maxRetries: retry?.maxRetries ?? 3, baseDelayMs: retry?.baseDelayMs ?? 2000 },
+					retry,
 				);
 				const out = assembleFallback(r.summary, prepareAppendix(input, cfg), why);
 				return {
@@ -195,44 +220,65 @@ export default function (pi: ExtensionAPI): void {
 		try {
 			// 当前上下文：和主对话下一轮要发的一样（主对话也是 buildSessionProjection → convertToLlm）
 			const current = convertToLlm(ctx.sessionManager.buildSessionProjection().messages);
-			const req = prepareRequest({ ...input, customInstructions, promptTemplate: tpl.text }, cfg);
-			let appended = 0;
-			const callModel: CallModel = async (instruction, opts) => {
-				inFlight.add(id);
-				try {
-					// pi 自己的发送通道（鉴权、会话头和主对话一样）。pi-ai 按当前上下文拼出请求后，
-					// 系统提示、工具等照抄记下的请求，只取它记下之后多出来的消息，末尾加指令
-					const stream = ctx.modelRegistry.streamSimple(
-						model,
-						{ systemPrompt: "", messages: current },
-						{
-							maxTokens: opts.maxTokens,
-							signal,
-							sessionId: id,
-							onPayload: (built: unknown) => {
-								const extra = newMessagesSince(cap.payload, built as Record<string, unknown>);
-								appended = extra.length;
-								const body = buildForkBody(cap.payload, api, instruction, opts.maxTokens, extra);
-								dumpBody(body);
-								return body;
-							},
-						},
-					);
-					return replyOf(await stream.result());
-				} finally {
-					inFlight.delete(id);
-				}
+			const instruction = summaryInstruction(tpl.text, customInstructions);
+			const tools = turnTools(ctx, pi.getActiveTools(), { shellPath: settings.shellPath, commandPrefix: settings.shellCommandPrefix });
+			let appended = -1;
+			const driver: TurnDriver = {
+				// pi 自己的发送通道（鉴权、会话头和主对话一样）。pi-ai 按当前上下文 + 这一轮的消息拼出请求后，
+				// 系统提示、工具等照抄记下的请求，只取它记下之后多出来的消息接在后面
+				send: (messages, opts) =>
+					retryAssistantCall(
+						async () =>
+							ctx.modelRegistry
+								.streamSimple(
+									model,
+									{ systemPrompt: "", messages: [...current, ...(messages as unknown as typeof current)] },
+									{
+										maxTokens: opts.maxTokens,
+										signal,
+										sessionId: id,
+										onPayload: (built: unknown) => {
+											const extra = newMessagesSince(cap.payload, built as Record<string, unknown>);
+											if (appended < 0) appended = extra.length - 1;
+											const body = buildForkBody(cap.payload, opts.maxTokens, extra);
+											dumpBody(body);
+											return body;
+										},
+									},
+								)
+								.result(),
+						retry,
+						signal,
+					) as unknown as ReturnType<TurnDriver["send"]>,
+				execute: async (call, reply) => {
+					if (!tools.some((t) => t.name === call.name)) {
+						return { content: [{ type: "text", text: `写 Summary 这一轮只能用：${tools.map((t) => t.name).join("、")}` }], isError: true };
+					}
+					ctx.ui.setStatus("xbj-compact", `写 Summary：${call.name} ${String(call.arguments?.path ?? call.arguments?.command ?? "").slice(0, 60)}`);
+					const out = await runToolCall(call as never, { tools: tools as never, assistantMessage: reply as never, context: { systemPrompt: "", messages: [] } as never, signal });
+					return { content: out.result.content as never, isError: out.isError };
+				},
 			};
-			const result = await runCheckpoint(callModel, req, cfg);
-			if (!result.ok) return fallback(result.reason, "warning");
-			result.details.xbjCompact.appended = appended;
+			inFlight.add(id);
+			let turn: Awaited<ReturnType<typeof runSummaryTurn>>;
+			try {
+				turn = await runSummaryTurn(driver, instruction, cfg);
+			} finally {
+				inFlight.delete(id);
+				ctx.ui.setStatus("xbj-compact", undefined);
+			}
+			// 没跑成也可能已经改过文件：清单照样带上
+			input = { ...input, fileOps: addTurnFiles(input.fileOps, turn.files) };
+			if (turn.files.edited.size) ctx.ui.notify(`xbj-compact：写 Summary 时改了文件：${[...turn.files.edited].join("、")}`, "info");
+			if (!turn.ok) return fallback(turn.reason, "warning");
+			const out = finishSummary(turn, prepareAppendix(input, cfg), appended);
 			return {
 				compaction: {
-					summary: result.summary,
+					summary: out.summary,
 					firstKeptEntryId: preparation.firstKeptEntryId,
 					tokensBefore: preparation.tokensBefore,
-					usage: result.usage as never,
-					details: result.details,
+					usage: turn.usage as never,
+					details: out.details,
 				},
 			};
 		} catch (error) {

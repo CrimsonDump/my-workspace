@@ -9,6 +9,7 @@
  *
  * 写法（Claude Code 的做法）：压缩这一轮就是主对话的下一轮，只是末尾多一条「写 Summary」的用户消息。
  * 系统提示、工具、思考强度和之前的消息跟主对话一个字节都不差，服务端前缀缓存能接上；模型看到的是完整原样的上下文。
+ * 这一轮也能用工具（读写文件、跑命令），要不要用由 prompt.md 说；模型不再调工具、输出的那段文字就是 Summary。
  * 发不成就让 pi 默认压缩写正文，须知、原话、清单照样由程序附上（由扩展决定）。
  *
  * 设计见 pi/docs/xbj-compact-plan.md。
@@ -24,6 +25,8 @@ export interface CompactPromptConfig {
 	enabled: boolean;
 	/** 写 Summary 这一轮的输出上限（含思考） */
 	maxOutputTokens: number;
+	/** 写 Summary 这一轮最多发几次请求（每调一批工具就多一次）：只防死循环，到了就要求直接输出 */
+	maxSteps: number;
 	/** 第一条用户消息（通常是任务书）最多保留的字数（超了留头尾） */
 	firstMsgMaxChars: number;
 	/** 其余用户消息单条超长时保留头 / 尾 */
@@ -38,6 +41,7 @@ export interface CompactPromptConfig {
 export const DEFAULT_CONFIG: CompactPromptConfig = {
 	enabled: false,
 	maxOutputTokens: 32768,
+	maxSteps: 60,
 	firstMsgMaxChars: 20000,
 	perMsgHead: 3000,
 	perMsgTail: 1000,
@@ -276,6 +280,13 @@ export function handoffNote(docs: string[], fallbackReason?: string): string {
 // 文件清单（pi 不会接着用扩展生成的压缩条目里的清单，要自己并）
 // ---------------------------------------------------------------------------
 
+export interface ToolLogEntry {
+	tool: string;
+	/** 路径或命令，截短 */
+	arg: string;
+	ok: boolean;
+}
+
 export interface CheckpointDetails {
 	xbjCompact: {
 		version: 1;
@@ -283,6 +294,10 @@ export interface CheckpointDetails {
 		attempts: number;
 		/** 记下的主对话请求之后多出来、按正常格式接上的消息条数（最后一次回复、工具结果……） */
 		appended?: number;
+		/** 写 Summary 这一轮发了几次请求 */
+		steps?: number;
+		/** 这一轮调过的工具（会话记录里没有这一轮，改过什么只在这里查得到） */
+		tools?: ToolLogEntry[];
 		/** 正文由 pi 默认压缩写成时，分叉没成的原因 */
 		fallback?: string;
 	};
@@ -325,12 +340,12 @@ export function findPreviousDetails(entries: Array<Record<string, unknown>>): Ch
 /** 追加的那条指令以它开头；也用来认出自己发的分叉请求，不把它当成主对话请求记下来 */
 export const FORK_TAG = "<!-- xbj-compact fork -->";
 
-/** 追加的那条用户消息：prompt.md 原样，/compact 带的补充要求接在最后 */
-function instructionFor(input: CheckpointInput): string {
-	const body = input.promptTemplate.trim();
+/** 追加的那条用户消息：prompt.md 原样（前面加 FORK_TAG），/compact 带的补充要求接在最后 */
+export function summaryInstruction(template: string, customInstructions?: string): string {
+	const body = template.trim();
 	if (!body) throw new Error("压缩指令 prompt.md 是空的");
-	const extra = input.customInstructions?.trim();
-	return extra ? `${body}\n\n补充要求（来自 /compact）：${extra}` : body;
+	const extra = customInstructions?.trim();
+	return `${FORK_TAG}\n${body}${extra ? `\n\n补充要求（来自 /compact）：${extra}` : ""}`;
 }
 
 /** 程序附加的部分要用的输入 */
@@ -346,12 +361,6 @@ export interface AppendixInput {
 	cwd?: string;
 }
 
-export interface CheckpointInput extends AppendixInput {
-	customInstructions?: string;
-	/** 压缩指令模板 prompt.md 的原文（扩展负责读文件） */
-	promptTemplate: string;
-}
-
 /** 程序附加的部分：开头须知里的文档、原话段、记录段、文件清单 */
 export interface Appendix {
 	verbatimBlock: string;
@@ -359,11 +368,6 @@ export interface Appendix {
 	verbatimTotal: number;
 	fileLists: { readFiles: string[]; modifiedFiles: string[] };
 	docs: string[];
-}
-
-export interface PreparedRequest extends Appendix {
-	/** 追加在主对话后面的那条指令（系统提示、工具、之前的消息都沿用主对话的） */
-	user: string;
 }
 
 export function prepareAppendix(input: AppendixInput, cfg: CompactPromptConfig): Appendix {
@@ -388,16 +392,11 @@ export function prepareAppendix(input: AppendixInput, cfg: CompactPromptConfig):
 	return { verbatimBlock, recordBlock, verbatimTotal: total, fileLists: lists, docs: modifiedDocs(lists.modifiedFiles, input.cwd) };
 }
 
-/** 追加的那条指令，加上程序附加的部分 */
-export function prepareRequest(input: CheckpointInput, cfg: CompactPromptConfig): PreparedRequest {
-	return { user: `${FORK_TAG}\n${instructionFor(input)}`, ...prepareAppendix(input, cfg) };
-}
-
 // ---------------------------------------------------------------------------
 // 压缩这一轮 = 主对话的下一轮
 // 记下主对话最近一次请求（before_provider_request）当基准：系统提示、工具、思考强度等会进 prompt 的字段照抄它；
 // 消息由 pi-ai 按当前上下文现拼，前面必须和基准逐条一致，多出来的（最后一次回复、工具结果）按正常格式接上，
-// 末尾再加一条「写 Summary」。思路借自 pi-prefix-cache-compaction（MIT，github.com/jagdeepsinghdev/pi-prefix-cache-compaction）。
+// 再加一条「写 Summary」，之后的工具往返也照常接在后面。思路借自 pi-prefix-cache-compaction（MIT，github.com/jagdeepsinghdev/pi-prefix-cache-compaction）。
 // ---------------------------------------------------------------------------
 
 export type WireApi = "openai-completions" | "anthropic-messages";
@@ -514,21 +513,14 @@ export function newMessagesSince(captured: Record<string, unknown>, built: Recor
 	return bm.slice(bi + n);
 }
 
-/** 记下的请求 + 之后多出来的消息 + 末尾一条指令；只改输出上限和流式开关 */
-export function buildForkBody(
-	captured: Record<string, unknown>,
-	api: WireApi,
-	instruction: string,
-	maxTokens: number,
-	newMessages: unknown[] = [],
-): Record<string, unknown> {
-	const msg = api === "openai-completions" ? { role: "user", content: instruction } : { role: "user", content: [{ type: "text", text: instruction }] };
-	const body: Record<string, unknown> = { ...captured, messages: [...((captured.messages as unknown[]) ?? []), ...newMessages, msg], stream: true };
+/** 记下的请求 + 之后多出来的消息（最后一次回复、写 Summary 的指令、这一轮的工具往返）；只改输出上限和流式开关 */
+export function buildForkBody(captured: Record<string, unknown>, maxTokens: number, newMessages: unknown[]): Record<string, unknown> {
+	const body: Record<string, unknown> = { ...captured, messages: [...((captured.messages as unknown[]) ?? []), ...newMessages], stream: true };
 	const field = "max_completion_tokens" in captured && !("max_tokens" in captured) ? "max_completion_tokens" : "max_tokens";
 	delete body.max_tokens;
 	delete body.max_completion_tokens;
 	body[field] = maxTokens;
-	assertPrefixPreserved(captured, body, newMessages.length + 1);
+	assertPrefixPreserved(captured, body, newMessages.length);
 	return body;
 }
 
@@ -555,16 +547,24 @@ export function assembleFallback(piSummary: string, a: Appendix, reason: string)
 	};
 }
 
-export interface ModelReply {
-	text: string;
-	usage?: UsageLike;
-	stopReason?: string;
-	errorMessage?: string;
-	/** 回复里的工具调用个数（写 Summary 时不许调工具） */
-	toolCalls?: number;
+type TurnBlock = { type: string; text?: string; id?: string; name?: string; arguments?: unknown };
+/** 这一轮里的消息，pi 的消息格式 */
+export type TurnMessage =
+	| { role: "user"; content: TurnBlock[]; timestamp: number }
+	| { role: "assistant"; content: TurnBlock[]; stopReason?: string; errorMessage?: string; usage?: unknown }
+	| { role: "toolResult"; toolCallId: string; toolName: string; content: TurnBlock[]; isError: boolean; timestamp: number };
+export type AssistantReply = Extract<TurnMessage, { role: "assistant" }>;
+export interface ToolCall {
+	id: string;
+	name: string;
+	arguments: Record<string, unknown>;
 }
-/** 发一次：主对话请求 + 末尾追加 instruction */
-export type CallModel = (instruction: string, opts: { maxTokens: number }) => Promise<ModelReply>;
+
+/** 这一轮要的两件事：发请求（主对话当前上下文 + messages），执行一个工具 */
+export interface TurnDriver {
+	send(messages: TurnMessage[], opts: { maxTokens: number }): Promise<AssistantReply>;
+	execute(call: ToolCall, reply: AssistantReply): Promise<{ content: TurnBlock[]; isError: boolean }>;
+}
 
 function addUsage(a: UsageLike | undefined, b: UsageLike | undefined): UsageLike | undefined {
 	if (!a) return b;
@@ -579,46 +579,87 @@ function addUsage(a: UsageLike | undefined, b: UsageLike | undefined): UsageLike
 	return out;
 }
 
-export type CheckpointResult =
-	| { ok: true; summary: string; modelText: string; usage?: UsageLike; details: CheckpointDetails; attempts: number; retryReason?: string }
-	| { ok: false; reason: string; usage?: UsageLike; attempts: number; lastText?: string };
+export interface TurnFiles {
+	read: Set<string>;
+	edited: Set<string>;
+}
 
-/** 调一次模型；没跑成（没输出、被截断、调了工具）带着问题重试一次；还不行就报失败（调用方改由 pi 默认压缩写正文） */
-export async function runCheckpoint(callModel: CallModel, req: PreparedRequest, cfg: CompactPromptConfig): Promise<CheckpointResult> {
-	let usage: UsageLike | undefined;
-	let user = req.user;
-	let lastText = "";
-	let reason = "";
-	for (let attempt = 1; attempt <= 2; attempt++) {
-		const reply = await callModel(user, { maxTokens: cfg.maxOutputTokens });
-		usage = addUsage(usage, reply.usage);
+export type TurnResult = { steps: number; nudges: number; tools: ToolLogEntry[]; files: TurnFiles; usage?: UsageLike } & (
+	| { ok: true; text: string }
+	| { ok: false; reason: string }
+);
+
+const userMessage = (text: string): TurnMessage => ({ role: "user", content: [{ type: "text", text }], timestamp: Date.now() });
+const textOf = (m: AssistantReply) =>
+	m.content
+		.filter((b) => b.type === "text")
+		.map((b) => b.text ?? "")
+		.join("\n")
+		.trim();
+
+/**
+ * 跑完「写 Summary」这一轮：和普通一轮一样，调工具就执行、结果接回去再发，直到模型只输出文字，那段文字就是 Summary。
+ * 内容不检查（写什么、多长、动不动文件都由 prompt.md 说）；没输出或被截断就接着提醒，最多 2 次。
+ */
+export async function runSummaryTurn(driver: TurnDriver, instruction: string, cfg: CompactPromptConfig): Promise<TurnResult> {
+	const messages: TurnMessage[] = [userMessage(instruction)];
+	const done = { steps: 0, nudges: 0, tools: [] as ToolLogEntry[], files: { read: new Set<string>(), edited: new Set<string>() }, usage: undefined as UsageLike | undefined };
+	for (;;) {
+		done.steps++;
+		const reply = await driver.send(messages, { maxTokens: cfg.maxOutputTokens });
+		done.usage = addUsage(done.usage, reply.usage as UsageLike | undefined);
 		if (reply.stopReason === "error" || reply.stopReason === "aborted") {
-			return { ok: false, reason: `模型调用失败：${reply.errorMessage ?? reply.stopReason}`, usage, attempts: attempt };
+			return { ...done, ok: false, reason: `模型调用失败：${reply.errorMessage ?? reply.stopReason}` };
 		}
-		const text = reply.text.trim();
-		lastText = text;
-		// 只看这一轮有没有跑成，不看内容：写什么、多长、分几节都由 prompt.md 说了算
-		const problems: string[] = [];
-		if (!text) problems.push("没有输出正文");
-		if (reply.stopReason === "length") problems.push("输出被截断（撞到输出上限）");
-		if ((reply.toolCalls ?? 0) > 0 || reply.stopReason === "toolUse") problems.push("调用了工具（写 Summary 时不许调工具，只输出文字）");
-		if (!problems.length) {
-			return {
-				ok: true,
-				summary: assembleCheckpoint(text, req),
-				modelText: text,
-				usage,
-				attempts: attempt,
-				retryReason: attempt > 1 ? reason : undefined,
-				details: {
-					xbjCompact: { version: 1, verbatimTotal: req.verbatimTotal, attempts: attempt },
-					readFiles: req.fileLists.readFiles,
-					modifiedFiles: req.fileLists.modifiedFiles,
-				},
-			};
-		}
-		reason = problems.join("；");
-		user = `${req.user}\n\n上一次输出的问题：${reason}。请重新输出完整的 Summary。`;
+		messages.push(reply);
+		const calls = reply.content.filter((b) => b.type === "toolCall") as unknown as ToolCall[];
+		const cut = reply.stopReason === "length";
+		let problem = "";
+		if (calls.length) {
+			const stop = done.steps >= cfg.maxSteps;
+			for (const call of calls) {
+				// 被截断的回复里参数可能不全，不执行
+				const why = cut ? "输出被截断，这次调用没有执行" : stop ? "步数到上限，这次调用没有执行" : "";
+				const r = why ? { content: [{ type: "text", text: why }], isError: true } : await driver.execute(call, reply);
+				messages.push({ role: "toolResult", toolCallId: call.id, toolName: call.name, content: r.content, isError: r.isError, timestamp: Date.now() });
+				const path = typeof call.arguments?.path === "string" ? call.arguments.path : undefined;
+				done.tools.push({ tool: call.name, arg: String(path ?? call.arguments?.command ?? JSON.stringify(call.arguments ?? {})).slice(0, 200), ok: !r.isError });
+				if (path && !r.isError) {
+					if (call.name === "read") done.files.read.add(path);
+					if (call.name === "edit" || call.name === "write") done.files.edited.add(path);
+				}
+			}
+			if (!stop) continue;
+			problem = `已经 ${done.steps} 步了，不要再调用工具`;
+		} else if (cut) problem = "上一次输出被截断（撞到输出上限），写短一些";
+		else if (!textOf(reply)) problem = "上一次没有输出文字";
+		else return { ...done, ok: true, text: textOf(reply) };
+		if (done.nudges >= 2) return { ...done, ok: false, reason: problem };
+		done.nudges++;
+		messages.push(userMessage(`${problem}。请直接输出完整的 Summary。`));
 	}
-	return { ok: false, reason, usage, attempts: 2, lastText };
+}
+
+/** 这一轮读过 / 改过的文件并进文件清单 */
+export function addTurnFiles(fileOps: FileOpsLike, files: TurnFiles): FileOpsLike {
+	return { read: new Set([...fileOps.read, ...files.read]), written: new Set(fileOps.written), edited: new Set([...fileOps.edited, ...files.edited]) };
+}
+
+/** 这一轮跑成了：拼成要存进会话的 Summary 和记录 */
+export function finishSummary(turn: Extract<TurnResult, { ok: true }>, a: Appendix, appended: number): { summary: string; details: CheckpointDetails } {
+	return {
+		summary: assembleCheckpoint(turn.text, a),
+		details: {
+			xbjCompact: {
+				version: 1,
+				verbatimTotal: a.verbatimTotal,
+				attempts: turn.nudges + 1,
+				appended,
+				steps: turn.steps,
+				...(turn.tools.length ? { tools: turn.tools } : {}),
+			},
+			readFiles: a.fileLists.readFiles,
+			modifiedFiles: a.fileLists.modifiedFiles,
+		},
+	};
 }
