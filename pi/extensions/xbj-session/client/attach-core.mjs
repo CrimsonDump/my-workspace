@@ -919,7 +919,14 @@ export class RemoteAgentSession {
 	_rebuildManager(entries) {
 		const { SessionManager } = this._sdk;
 		const cwd = this._sessionManager.getCwd();
-		const sm = SessionManager.inMemory(cwd, undefined, entries);
+		// 真实 sid：getEntries() 会滤掉 session header，inMemory 拿不到 header.id
+		// 会生成随机 id——客户端从此与 host 会话对不上号（what-model-sees 的
+		// 磁盘同步按 sessionId 匹配 host 落盘快照）。传入镜像的 sid。
+		const sm = SessionManager.inMemory(
+			cwd,
+			typeof this._sessionId === "string" ? { id: this._sessionId } : undefined,
+			entries,
+		);
 		this._installManager(sm);
 	}
 
@@ -930,6 +937,15 @@ export class RemoteAgentSession {
 		sm.appendLabelChange = async function (_targetId, label) {
 			if (label) await rpc.request({ type: "set_session_name", name: label }, 30000);
 		};
+		// sessionFile（host 的真实会话文件，persist=false 不会写盘）：shutdown 的
+		// “To resume” 提示、/session 显示、以及扩展（what-model-sees）从镜像
+		// sessionFile 推导捕获目录都依赖它——resync/_rebuildManager 重建内存
+		// 管理器时也统一在这里补上，避免 /reload、压缩 resync 后丢失
+		if (this._sessionFile) {
+			try {
+				sm.sessionFile = this._sessionFile;
+			} catch {}
+		}
 		this._sessionManager = sm;
 		// takeover 真客户端：runner 上的 sessionManager 同步重指——扩展的
 		// ctx.sessionManager 要读到远端真条目与真 sid

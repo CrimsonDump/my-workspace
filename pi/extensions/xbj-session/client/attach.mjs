@@ -155,8 +155,14 @@ export async function attach(opts = {}) {
 	// 重启 agents-view 才生效，与常驻 pi 同级语义）
 	const services = await getServices(sdk, sessionCwd || process.cwd());
 
-	// 内存 sessionManager 灌入历史条目
-	const sm = sdk.SessionManager.inMemory(sessionCwd || process.cwd(), undefined, entriesR.entries ?? []);
+	// 内存 sessionManager 灌入历史条目（真实 sid：getEntries() 滤掉 session
+	// header，inMemory 会随机生成 id，需显式传入——/export jsonl 的 header、
+	// 扩展的 ctx.sessionManager.getSessionId() 都依赖它）
+	const sm = sdk.SessionManager.inMemory(
+		sessionCwd || process.cwd(),
+		typeof state.sessionId === "string" ? { id: state.sessionId } : undefined,
+		entriesR.entries ?? [],
+	);
 	session = new RemoteAgentSession({
 		rpc,
 		services,

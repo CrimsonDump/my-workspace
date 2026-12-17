@@ -15,9 +15,9 @@
  * Snapshots are sanitized: inline base64 images become placeholders and
  * secret-looking keys are redacted. See README.md for details.
  */
-import { CONFIG_DIR_NAME, type ExtensionAPI, type ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import { CONFIG_DIR_NAME, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { mkdir, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { CaptureStore, loadBaseline, readPersistedState } from "./capture.ts";
 import { buildHtml } from "./html.ts";
 import { SeenViewer } from "./viewer.ts";
@@ -28,10 +28,31 @@ export default function (pi: ExtensionAPI) {
 
 	// -- capture wiring -------------------------------------------------------
 
-	pi.on("session_start", async (_event, ctx) => {
-		// Prefer the global session dir; fall back to the project config dir.
+	/**
+	 * Resolve the disk capture directory.
+	 *
+	 * - Native pi: the session dir (persist=true, getSessionDir() is a real dir).
+	 * - Attach client / `pi --no-session`: an in-memory session manager whose
+	 *   getSessionDir() is "" (session-manager.js:671 persist ? … : ""). The
+	 *   captures live in the HOST's session dir — which is exactly the directory
+	 *   holding its session file (session-manager.js:735 joins getSessionDir()
+	 *   with the file name), so derive it from the mirrored sessionFile. Without
+	 *   one (plain --no-session) there is nowhere to put captures: keep "" = no
+	 *   persisting, no loading, same as before.
+	 */
+	function resolvePersistDir(ctx: ExtensionContext): string {
 		const sessionDir = ctx.sessionManager.getSessionDir();
-		store.persistDir = sessionDir ?? join(ctx.cwd, CONFIG_DIR_NAME, "what-model-sees");
+		if (sessionDir) return sessionDir;
+		if (sessionDir === "") {
+			const sessionFile = ctx.sessionManager.getSessionFile?.();
+			return sessionFile ? dirname(sessionFile) : "";
+		}
+		// Legacy fallback for managers without a session dir at all.
+		return join(ctx.cwd, CONFIG_DIR_NAME, "what-model-sees");
+	}
+
+	pi.on("session_start", async (_event, ctx) => {
+		store.persistDir = resolvePersistDir(ctx);
 		const sessionId = ctx.sessionManager.getSessionId();
 		store.setSessionId(sessionId);
 		const persisted = readPersistedState(ctx.sessionManager.getEntries() as Array<{ type: string; customType?: string; data?: unknown }>);
@@ -232,9 +253,15 @@ export default function (pi: ExtensionAPI) {
 			return;
 		}
 		if (arg === "dir") {
-			ctx.ui.notify(store.persistDir ?? "（未知）", "info");
+			ctx.ui.notify(store.persistDir || "（未知）", "info");
 			return;
 		}
+		// Disk catch-up before anything data-dependent: on the attach client the
+		// captures live in the host process and only the disk copies are visible
+		// here; same for a native store that started empty (/reload, resume).
+		// Idempotent — known files are never re-read, and a store with its own
+		// captures that never went through disk loading skips the scan entirely.
+		await store.syncFromDisk();
 		if (store.snapshots.length === 0) {
 			ctx.ui.notify(
 				store.enabled ? "尚无捕获的请求 — 先发一条消息给模型" : "捕获已停用（/seen on 开启），且尚无快照",

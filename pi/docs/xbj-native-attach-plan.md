@@ -135,10 +135,15 @@ Ctrl+X 强停、q/Esc <300ms（键所有权状态机原样）、PI_OFFLINE 空�
 4. cycleModel 反向：本地快照算前一个再 set_model。
 5. 客户端扩展动作面：appendEntry / setLabel / setActiveTools /
    refreshTools 落 no-op（无 RPC 等价物）。
-6. what-model-sees：/seen 全屏视图在客户端**能弹**（本次修复的主目标），
-   但捕获数据在 host 内存 + host 会话目录磁盘；客户端 store 为空会提示
-   「尚无捕获」。可选跟进（小改 our extension）：空 store 时从磁盘快照
-   目录（persistDir）加载 host 落盘的快照——先不做，列为后续项。
+6. what-model-sees：~~/seen 全屏视图在客户端能弹但捕获数据在 host、客户端
+   store 为空会提示「尚无捕获」~~ **已修（2026-12-17 二次交付）**：/seen 时
+   store 从磁盘增量补载同会话快照——客户端的 persistDir 从镜像的
+   sessionFile 推导（dirname＝host 会话目录＝host 的快照目录），按
+   sessionId 匹配 host 落盘的 request-*.json；每次 /seen 重扫增量，
+   attach 期间 host 新产生的捕获下次 /seen 可见。原生行为不变：本进程
+   已有捕获且从未走过磁盘路径时零扫描短路（内存优先）。附带修复：客户端
+   内存管理器此前因 getEntries() 滤掉 session header 而拿到**随机 sid**
+   （对拍实测发现），现已传入真实 sid（/export jsonl 的 header 同步修正）。
 7. 事件不进 client runner：依赖事件驱动刷新的扩展 UI 在客户端不自动更新
    （host 侧 setStatus/setWidget/notify 仍经转发生效）。
 
@@ -219,3 +224,22 @@ Ctrl+X 强停、q/Esc <300ms（键所有权状态机原样）、PI_OFFLINE 空�
   `agents-view.mjs`：import 改指 client/attach.mjs（少一跳，解除薄壳环）。
 - 对拍中新发现并修复：见 parity/README.md「arm-B 状态」节的缺口清单。
 - 维持不碰：真实 ~/.pi/agent/xbj-session 与 zpi registry（对拍/冒烟全隔离目录）。
+
+### 二次交付（2026-12-17，修 §三.6：attach 客户端 /seen 看到真实捕获）
+
+- `what-model-sees/capture.ts`：`CaptureStore.syncFromDisk()`——增量磁盘同步
+  （同 sessionId 匹配、known 文件不重读、半写文件下次重试、盘载+内存混合按
+  时间戳稳定排序、MEMORY_LIMIT 同样适用）；`diskLoaded` 标记控制重扫面。
+- `what-model-sees/index.ts`：persistDir 解析加内内存管理器分支
+  （sessionDir==="" 时从镜像 sessionFile 推导，dirname＝host 会话目录）；
+  handleSeen 在空检查前调 syncFromDisk（幂等增量，attach 期间新捕获下次
+  /seen 可见；打开中的 viewer 不实时刷新，关掉重开即见——取舍：目录监听
+  （fs.watch）实时但重、易碎，按需重扫最小侵入且零常驻成本）。
+- `xbj-session/client/`：三处 inMemory 重建（takeover/attach/_rebuildManager）
+  传入真实 sid（getEntries() 滤 session header，不传则随机 id，对拍实测
+  客户端 sid 与 host 对不上号）；`_installManager` 统一补 sessionFile
+  （resync 重建后不丢，/session 显示与捕获目录推导都依赖）。
+- 测试：parity b12 升级（viewer +「请求 #N」+ 消息 tab 真实内容 + 增量
+  5→6），两臂 44/44；单测 `test-sync.ts` 13 项；原生 /reload 后 /seen
+  补载验证（设计内补充路径）；真 pi 冒烟 1 条 模型服务（隔离目录，复刻
+  /tmp/xbjs-smoke 配方：models.json 软链 + 隔离 broker）。

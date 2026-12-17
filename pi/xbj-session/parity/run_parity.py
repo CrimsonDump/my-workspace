@@ -440,8 +440,16 @@ def run_arm_b(agent, broker, wd, logs, res: Results, only=None):
             m = s.mark()
             s.type_text("TOOLCALL")
             ok1 = s.wait_for("fixture-tool-ok", timeout=40, since=m)
-            m2 = s.mark()
-            ok2 = s.wait_for("收到", timeout=40, since=m2) if ok1 else False
+            if ok1:
+                # 收尾可能在 mark 前渲染（README 坑清单）：用工具结果定位之后的
+                # 全文检查，不用 since 窗口（同 a4）
+                s.wait_for("收到", timeout=40, since=m)
+                time.sleep(1.0)
+                vis = s.snapshot()
+                tail = vis[vis.rfind("fixture-tool-ok"):]
+                ok2 = "收到" in tail
+            else:
+                ok2 = False
             res.check("b4-toolcall", ok1 and ok2, f"工具结果渲染={ok1} 收尾轮={ok2}")
 
         if want("b5-footer"):
@@ -481,24 +489,51 @@ def run_arm_b(agent, broker, wd, logs, res: Results, only=None):
             time.sleep(1.0)
             res.check("b11-bash", ok and ok2, f"输出={ok} 命令块={ok2}")
 
-        # b12 全屏扩展 UI（/seen）：本地执行通道验证——命令在客户端本地跑
-        # （takeover 真 runner）。数据限制（设计稿 §三.6）：捕获在 host 内存，
-        # 客户端 store 空 → 显示「尚无捕获」warning 而非 viewer；viewer 全屏
-        # 通道由 b14-fx-overlay 独立验证。两者任一 = 命令本地执行成功。
+        # b12 全屏扩展 UI（/seen）：命令客户端本地执行 + 磁盘补载 host 侧真实
+        # 捕获（设计稿 §三.6 修复项，依赖 b1-b4 先跑过：host 的请求已落盘）。
+        # 客户端 store 内存为空 → /seen 时 syncFromDisk 按 sessionId 增量加载
+        # host 落盘的 request-*.json → viewer 弹出「请求 #N」；「4」进消息标签
+        # 能看到 host 侧发过的真实消息；再触发一轮新请求后重开 /seen 计数 +1
+        # （attach 期间的增量）。
         if want("b12-seen"):
             time.sleep(1.0)
             m = s.mark()
             s.keys(b"/seen\r")
-            w = s.wait_for("尚无捕获", timeout=10, since=m)
-            v = False
-            if not w:
-                v = s.wait_for(re.compile(r"what-model-seens"), timeout=5, since=m)
-                if v:
-                    s.keys(b"q")
-                    time.sleep(1.0)
-            res.check("b12-seen", w or v,
-                      "命令未本地执行（无 warning 也无 viewer）" if not (w or v) else
-                      ("warning（客户端无捕获数据，KNOWN §三.6）" if w else "viewer 弹出"))
+            ok_view = s.wait_for(re.compile(r"what-model-sees"), timeout=10, since=m)
+            ok_num = s.wait_for(re.compile(r"\u8bf7\u6c42 #\d+"), timeout=5, since=m) if ok_view else False
+            total1 = 0
+            ok_content = False
+            if ok_num:
+                vis = s.snapshot()
+                mm = re.findall(r"\u8bf7\u6c42 #(\d+)\uff08(\d+)/(\d+)\uff09", vis)
+                total1 = int(mm[-1][2]) if mm else 1
+                time.sleep(0.5)
+                m4 = s.mark()
+                s.keys(b"4")  # \u6d88\u606f\u6807\u7b7e\uff1ahost \u4fa7\u5bf9\u8bdd\u539f\u6587\uff08\u5355\u8dd1 b12 \u65f6\u53ea\u6709\u9996\u8f6e\u4f60\u597d\uff0c\u5168\u91cf\u8dd1\u542b b4 \u7684 TOOLCALL\uff09
+                ok_content = s.wait_for(
+                    re.compile(r"TOOLCALL|\u4f60\u597d|LONGSTREAM|THINK"), timeout=5, since=m4)
+                s.keys(b"q")
+                time.sleep(1.0)
+            # \u589e\u91cf\uff1aattach \u671f\u95f4 host \u65b0\u4ea7\u751f\u7684\u6355\u83b7\uff0c\u91cd\u5f00 /seen \u53ef\u89c1
+            ok_inc = False
+            if ok_content:
+                m2 = s.mark()
+                s.type_text("\u4f60\u597d")
+                if s.wait_for("\u6536\u5230", timeout=60, since=m2):
+                    time.sleep(1.5)  # host \u843d\u76d8 + agent_end flush \u5b8c\u6210
+                    m3 = s.mark()
+                    s.keys(b"/seen\r")
+                    if s.wait_for(re.compile(r"\u8bf7\u6c42 #\d+"), timeout=10, since=m3):
+                        vis2 = s.snapshot()
+                        # \u53d6\u6700\u540e\u4e00\u4e2a\u5339\u914d\uff1a\u7f13\u51b2\u533a\u91cc\u8fd8\u6709\u7b2c\u4e00\u6b21 viewer \u7684\u65e7 header
+                        mm2 = re.findall(r"\u8bf7\u6c42 #(\d+)\uff08(\d+)/(\d+)\uff09", vis2)
+                        total2 = int(mm2[-1][2]) if mm2 else 1
+                        ok_inc = total2 >= total1 + 1
+                        s.keys(b"q")
+                        time.sleep(0.8)
+            res.check("b12-seen", ok_view and ok_num and ok_content and ok_inc,
+                      f"viewer={ok_view} \u8bf7\u6c42\u53f7={ok_num} "
+                      f"\u5185\u5bb9={ok_content} \u589e\u91cf={ok_inc}\uff08total {total1}\uff09")
 
         # b13 压缩块
         if want("b13-compact"):

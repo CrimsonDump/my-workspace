@@ -183,10 +183,12 @@ async function takeover(im, sdk, opts) {
 	const services = localRuntime.services;
 	const runner = localSession.extensionRunner;
 
-	// 3) 远端内存管理器灌历史；sessionFile 展示用（persist=false 不写盘）
+	// 3) 远端内存管理器灌历史；sessionFile 展示用（persist=false 不写盘）。
+	//    真实 sid：getEntries() 滤掉 session header，inMemory 会随机生成 id，
+	//    必须显式传入（what-model-sees 按 sid 匹配 host 落盘的快照）
 	const sm = sdk.SessionManager.inMemory(
 		localSession.sessionManager.getCwd(),
-		undefined,
+		typeof state.sessionId === "string" ? { id: state.sessionId } : undefined,
 		entriesR.entries ?? [],
 	);
 	try {

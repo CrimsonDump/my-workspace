@@ -137,6 +137,22 @@ export class CaptureStore {
 	/** Snapshots written to disk before their response info arrived. */
 	private dirty = new Set<RequestSnapshot>();
 
+	/**
+	 * Basenames of snapshot files this store already knows about — captured here
+	 * (added in beginRequest) or loaded from disk (added in syncFromDisk). Used to
+	 * keep incremental syncs idempotent and to never re-read a file this process
+	 * itself wrote. Names survive MEMORY_LIMIT eviction on purpose: an evicted
+	 * capture must not come back from disk.
+	 */
+	private knownFileNames = new Set<string>();
+
+	/**
+	 * True once a syncFromDisk() actually loaded a snapshot (attach client, or a
+	 * native process whose store started empty — /reload / resume). While false,
+	 * a store with its own in-memory captures skips disk scans entirely.
+	 */
+	diskLoaded = false;
+
 	setTurn(turnIndex: number): void {
 		this.turnIndex = turnIndex;
 	}
@@ -251,12 +267,67 @@ export class CaptureStore {
 			sessionId: this.sessionId,
 		};
 		this.snapshots.push(snapshot);
+		this.knownFileNames.add(snapshot.file);
 		if (this.snapshots.length > MEMORY_LIMIT) {
 			this.snapshots.splice(0, this.snapshots.length - MEMORY_LIMIT);
 		}
 		this.dirty.add(snapshot);
 		void this.persist(snapshot);
 		return snapshot;
+	}
+
+	/**
+	 * Incrementally pick up snapshots another process persisted for the SAME
+	 * session (attach client: the capturing lives in the host process; native
+	 * /reload or resume: the previous extension instance of this session).
+	 *
+	 * Semantics: in-memory captures stay authoritative. A store that already
+	 * holds captures and never loaded from disk short-circuits (native behavior
+	 * unchanged, zero scan cost); once disk loading has kicked in, every call
+	 * rescans so captures made while attached show up on the next /seen. Only
+	 * same-session files (sessionId match) are loaded — snapshots of other
+	 * sessions in the shared directory are recorded as known and skipped.
+	 * Idempotent: files already known are never re-read; a file that fails to
+	 * parse (being written right now) is retried on the next call.
+	 */
+	async syncFromDisk(): Promise<void> {
+		const dir = this.persistDir;
+		if (!dir) return;
+		if (this.snapshots.length > 0 && !this.diskLoaded) return;
+		try {
+			const candidates = (await readdir(dir)).filter(
+				(f) => f.startsWith("request-") && f.endsWith(".json") && !this.knownFileNames.has(f),
+			);
+			if (candidates.length === 0) return;
+			const timed = await Promise.all(
+				candidates.map(async (f) => {
+					try {
+						return { f, mtime: (await stat(join(dir, f))).mtimeMs };
+					} catch {
+						return { f, mtime: 0 };
+					}
+				}),
+			);
+			timed.sort((a, b) => a.mtime - b.mtime); // oldest first: append keeps chronological order
+			const loaded: RequestSnapshot[] = [];
+			for (const { f } of timed) {
+				const snapshot = await loadSnapshotFile(join(dir, f));
+				if (!snapshot) continue; // half-written file: not recorded, retried next sync
+				this.knownFileNames.add(f);
+				if (this.sessionId && snapshot.sessionId === this.sessionId) loaded.push(snapshot);
+			}
+			if (loaded.length === 0) return;
+			this.snapshots.push(...loaded);
+			// Scan order is chronological, but be safe when disk and in-memory
+			// captures mix: stable sort by capture timestamp interleaves them right.
+			this.snapshots.sort((a, b) => a.timestamp - b.timestamp);
+			if (this.snapshots.length > MEMORY_LIMIT) {
+				this.snapshots.splice(0, this.snapshots.length - MEMORY_LIMIT);
+			}
+			this.diskLoaded = true;
+		} catch {
+			/* best-effort: unreadable dir etc. */
+		}
 	}
 
 	/** Re-write snapshots whose response info arrived after their first write. */

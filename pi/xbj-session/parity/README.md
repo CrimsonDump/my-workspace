@@ -56,7 +56,7 @@ xbj 特有语义（← 退 agents 视图等）按各自预期分别断言。
 | a6/b6 | 斜杠命令面板 | `/c` 触发补全列表（compact） |
 | a8/b10 | /hotkeys 键位表 | `Open model selector` |
 | a9/b11 | !cmd bash 模式 | `$ echo` + 输出 |
-| a10/b12 | **/seen 全屏扩展 UI** | viewer 弹出 + `请求 #N`（新客户端核心验收项） |
+| a10/b12 | **/seen 全屏扩展 UI** | viewer 弹出 + `请求 #N` + 消息 tab 真实内容 + 增量（b12 验证磁盘补载：host 侧捕获 → 客户端可见） |
 | a11/b13 | 压缩块 | `[compaction] Compacted from …` |
 | a7/b9 | 进程退出 | Ctrl+C×2（**间隔须 <500ms**，interactive-mode.js:3671） |
 | b7 | ← 退 agents 视图 | `pi agents` 出现（<3s） |
@@ -135,9 +135,24 @@ b1/b4 验证仍通）。真 pi 冒烟（模型服务 真端点，1 条「只回�
   RPC ui context 对 custom() 是 no-op，/seen 全屏弹不出。修：localRunner 模式
   下 prompt 先判本地命令（与 agent-session._tryExecuteExtensionCommand 同构），
   本地 runner + 本地 ctx（ctx.mode==="tui"）执行。
-- **b12-seen 的数据限制**（设计稿 §三.6）：捕获在 host 内存，客户端 store
-  空 → /seen 显示「尚无捕获」warning（命令本地执行 ✓，viewer 全屏通道由
-  b14-fx-overlay 独立验证）。
+- **b12-seen 的数据限制（设计稿 §三.6）已修（二次交付）**：捕获在 host 内存，
+  客户端 store 空 → /seen 显示「尚无捕获」warning（命令本地执行 ✓，viewer 全屏
+  通道由 b14-fx-overlay 独立验证）。
+
+二次交付（修 §三.6）时又发现并修的缺口：
+
+- **客户端内存管理器拿的是随机 sid**：`getEntries()` 会滤掉 session header，
+  `SessionManager.inMemory(cwd, undefined, entries)` 找不到 header.id 就随机生
+  成——客户端 sid 与 host 会话对不上号，what-model-sees 按 sessionId 匹配
+  磁盘快照永远落空（对拍实测：persistDir 已对、sid 随机 → 同步 0 条）。修：
+  三处 inMemory 重建（takeover / attach / _rebuildManager）显式传入真实 sid；
+  顺带 _installManager 统一补 sessionFile（resync 重建后不再丢，「To resume」
+  提示与捕获目录推导都依赖它）。
+- **b12 断言取数要用 findall 取最后一个匹配**：pty 缓冲区里第一次 viewer 的
+  旧 header（5/5）仍在，re.search 从头搜会把增量轮（6/6）误判成没长。
+- **b4 收尾轮断言同样有 since=mark 竞争**（收尾可能在 mark 前渲染，全量跑
+  第三次实测抖出 FAIL）：改成与 a4 同款的「工具结果定位之后的全文检查」。
+  这也是坑清单里早已记录的模式，b4 此前漏改。
 
 历史注（保留防重踭）：arm-B 基线曾须等 attach-cluster 交付（中间态语法
 错误会弄挂 attach-client——14:23 实测），已于交付后完成迁移。
