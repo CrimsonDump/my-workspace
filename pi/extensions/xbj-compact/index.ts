@@ -1,21 +1,18 @@
 /**
  * xbj-compact：接管 pi 的压缩摘要（session_before_compact），用 Claude Code 的做法。
  *
- * - 压缩这一轮就是主对话的下一轮：当前的完整上下文，末尾多一条「写 Summary」的用户消息。
- *   记下主对话最近一次请求当基准，系统提示、工具、思考强度、缓存键照抄它；消息由 pi-ai 按当前上下文现拼，
+ * - 压缩这一轮就是主对话的下一轮：当前的完整上下文，末尾多一条「写 Summary」的用户消息（prompt.md 原样，
+ *   /compact 带的补充要求接在后面）。Summary 全部由模型写：程序不往里附加任何内容，也不检查。
+ * - 记下主对话最近一次请求当基准，系统提示、工具、思考强度、缓存键照抄它；消息由 pi-ai 按当前上下文现拼，
  *   前面和基准逐条一致才发（服务端前缀缓存接得上），多出来的（最后一次回复、工具结果）按正常格式接在后面。
- * - 这一轮和普通一轮一样能用 read / bash / edit / write：调了就执行、结果接回去再发，直到模型只输出文字，那段文字就是 Summary。
- *   要不要动文件、写什么全由 prompt.md 说，程序不检查；没输出或被截断就接着提醒，最多 2 次。
- *   这一轮不写进会话；调过的工具记在压缩记录的 details.xbjCompact.tools，改过文件会弹提示。
+ * - 这一轮和普通一轮一样能用 read / bash / edit / write：调了就执行、结果接回去再发，直到模型只输出文字，
+ *   那段文字原样存进会话就是 Summary。这一轮不写进会话；调过的工具记在 details.xbjCompact.tools，改过文件会弹提示。
  *   注意：这一轮的工具调用不经过别的扩展的 tool_call / tool_result 钩子，扩展注册的工具也用不了。
- * - 用户原话由程序逐字附在 Summary 后面（跨多次压缩累积）。
- * - Summary 开头由程序附接手须知：先重读本会话改过的文档、否决过的不选回去、冲突以文件 / 原话为准。
  * - 记下的主对话请求只用来让请求一字不差、接上前缀缓存。没记下（刚打开、/reload 过、上次压缩后还没发过、换过模型）
  *   就用 pi-ai 按当前会话现拼的请求，照样自己写；details.xbjCompact.cold 记原因。
- * - 写不成（上下文超窗、读不了 prompt.md、提醒后仍没跑成、出错）才让 pi 默认压缩写正文，
- *   须知、原话、文件清单照样附上，并提示原因；pi 默认压缩也失败就完全交回 pi。
+ * - 写不成（上下文超窗、读不了 prompt.md、提醒后仍没跑成、出错）才让 pi 默认压缩写，程序一行不加，并提示原因；
+ *   pi 默认压缩也失败就完全交回 pi。
  * - 压缩时状态栏每秒刷新进度（秒数、第几次请求、已输出多少字、在跑哪个工具）。
- * - 屏幕上把 Summary 里附的用户原话折成一行（registerMarkdownTransformer，只改显示）。
  * - 自动压缩连续失败 stopAfterFailures 次就停下这一轮（防止失败后照常干活、再触发压缩的循环）
  * - 排查用：环境变量 XBJ_COMPACT_DUMP=<目录> 时，把压缩那一轮实际发出的每个请求体存成 compact-<时间>.json
  *   （主对话的请求 what-model-sees 会记，压缩这一轮它看不到）
@@ -43,24 +40,16 @@ import {
 	createWriteToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import {
-	type AppendixInput,
 	type TurnDriver,
 	PrefixChangedError,
 	type WireApi,
-	addTurnFiles,
 	assembleFallback,
 	buildForkBody,
-	collectUserTexts,
-	findPreviousDetails,
 	finishSummary,
-	foldForDisplay,
 	isCapturablePayload,
 	loadConfig,
-	mergeFileOps,
 	newMessagesSince,
-	prepareAppendix,
 	runSummaryTurn,
-	splitCheckpoint,
 	summaryInstruction,
 	wireApi,
 } from "./core.ts";
@@ -145,12 +134,9 @@ function progressLine(ctx: ExtensionContext) {
 export default function (pi: ExtensionAPI): void {
 	const config = () => loadConfig((pi.getSettings() as { xbjCompact?: unknown }).xbjCompact);
 	const captures = new Map<string, Capture>();
-	/** 正在发本扩展自己的请求的会话：这期间的 before_provider_request 不记 */
+	/** 正在发本扩展自己的请求的会话（分叉轮或 fallback）：这期间的 before_provider_request 不记，压缩轮的请求不会被当成主对话基准 */
 	const inFlight = new Set<string>();
 	let consecutiveFailures = 0;
-
-	// 只改屏幕显示：几十条用户原话展开来像刚发了一堆消息，折成一行。存的和发给模型的都不变
-	pi.registerMarkdownTransformer((markdown) => foldForDisplay(markdown), { messageTypes: ["summary"] });
 
 	pi.on("before_provider_request", (event, ctx) => {
 		const cfg = config();
@@ -176,22 +162,8 @@ export default function (pi: ExtensionAPI): void {
 		if (!cfg.enabled) return;
 		const model = ctx.model as (ModelLike & Parameters<typeof ctx.modelRegistry.streamSimple>[0]) | undefined;
 		if (!model) return;
-		const { preparation, branchEntries, customInstructions, signal, reason } = event;
+		const { preparation, customInstructions, signal, reason } = event;
 		const id = ctx.sessionManager.getSessionId();
-
-		const prev = findPreviousDetails(branchEntries as unknown as Array<Record<string, unknown>>);
-		let input: AppendixInput = {
-			...collectUserTexts(
-				[...preparation.messagesToSummarize, ...preparation.turnPrefixMessages],
-				preparation.previousSummary,
-				branchEntries as unknown as Array<Record<string, unknown>>,
-				preparation.firstKeptEntryId,
-			),
-			previousSummary: preparation.previousSummary,
-			sessionFile: ctx.sessionManager.getSessionFile(),
-			fileOps: mergeFileOps(preparation.fileOps, prev),
-			cwd: ctx.cwd,
-		};
 
 		const settings = pi.getSettings() as {
 			retry?: { enabled?: boolean; maxRetries?: number; baseDelayMs?: number };
@@ -200,18 +172,16 @@ export default function (pi: ExtensionAPI): void {
 		};
 		const retry = { enabled: settings.retry?.enabled ?? true, maxRetries: settings.retry?.maxRetries ?? 3, baseDelayMs: settings.retry?.baseDelayMs ?? 2000 };
 
-		/** 分叉没成：正文让 pi 默认压缩写，须知、原话、清单照样附上。返回 undefined = 完全交回 pi */
+		/** 分叉没成：正文让 pi 默认压缩写，程序一行不加。返回 undefined = 完全交回 pi */
 		const fallback = async (why: string, level: "info" | "warning") => {
 			if (signal.aborted) return;
 			ctx.ui.notify(`xbj-compact：${why}，正文改由 pi 默认压缩写`, level);
-			const old = splitCheckpoint(preparation.previousSummary);
 			inFlight.add(id);
 			const progress = progressLine(ctx);
 			progress.set("pi 默认压缩在写 Summary");
 			try {
 				const r = await compact(
-					// 上一份是本扩展写的就只给正文：须知和原话由程序附，不让模型再抄一遍
-					{ ...preparation, previousSummary: old.ours ? old.modelPart || undefined : preparation.previousSummary },
+					preparation,
 					model,
 					undefined,
 					undefined,
@@ -222,7 +192,7 @@ export default function (pi: ExtensionAPI): void {
 					undefined,
 					retry,
 				);
-				const out = assembleFallback(r.summary, prepareAppendix(input, cfg), why);
+				const out = assembleFallback(r.summary, why);
 				return {
 					compaction: {
 						summary: out.summary,
@@ -326,11 +296,9 @@ export default function (pi: ExtensionAPI): void {
 				inFlight.delete(id);
 				progress.stop();
 			}
-			// 没跑成也可能已经改过文件：清单照样带上
-			input = { ...input, fileOps: addTurnFiles(input.fileOps, turn.files) };
 			if (turn.files.edited.size) ctx.ui.notify(`xbj-compact：写 Summary 时改了文件：${[...turn.files.edited].join("、")}`, "info");
 			if (!turn.ok) return fallback(turn.reason, "warning");
-			const out = finishSummary(turn, prepareAppendix(input, cfg), base ? { appended } : { cold });
+			const out = finishSummary(turn, base ? { appended } : { cold });
 			return {
 				compaction: {
 					summary: out.summary,
