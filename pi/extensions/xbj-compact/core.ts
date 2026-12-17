@@ -5,7 +5,7 @@
  *   - 用户原话：程序逐字附在 Summary 后面（跨多次压缩累积，有单条与总量上限）
  *   - 会话文件路径、读过 / 改过的文件清单：程序附上
  *   - 开头的接手须知（先重读改过的文档、否决过的不选回去……）：程序写；这部分职责原来在 compact-guard
- *   - 目标、约束、裁定、进展、检查、下一步、代号：模型写，有字数预算、必有的节、不合格重试一次
+ *   - 目标、约束、裁定、进展、检查、下一步、代号：模型写；写什么、多长、分几节全由 prompt.md 决定，程序不检查内容
  *
  * 写法（Claude Code 的做法）：压缩这一轮就是主对话的下一轮，只是末尾多一条「写 Summary」的用户消息。
  * 系统提示、工具、思考强度和之前的消息跟主对话一个字节都不差，服务端前缀缓存能接上；模型看到的是完整原样的上下文。
@@ -22,10 +22,7 @@ import { extname, resolve } from "node:path";
 
 export interface CompactPromptConfig {
 	enabled: boolean;
-	/** 模型写的部分（不含程序附加的原话 / 清单）的目标字数 */
-	budgetChars: number;
-	/** 超过 budgetChars × 这个倍数就退回重写 */
-	budgetSlack: number;
+	/** 写 Summary 这一轮的输出上限（含思考） */
 	maxOutputTokens: number;
 	/** 第一条用户消息（通常是任务书）最多保留的字数（超了留头尾） */
 	firstMsgMaxChars: number;
@@ -40,8 +37,6 @@ export interface CompactPromptConfig {
 
 export const DEFAULT_CONFIG: CompactPromptConfig = {
 	enabled: false,
-	budgetChars: 6000,
-	budgetSlack: 1.5,
 	maxOutputTokens: 32768,
 	firstMsgMaxChars: 20000,
 	perMsgHead: 3000,
@@ -179,7 +174,8 @@ export function splitCheckpoint(summary: string | undefined): {
 } {
 	if (!summary) return { ours: false, modelPart: "", verbatim: [], total: 0 };
 	if (!summary.startsWith(MARKER)) return { ours: false, modelPart: summary.trim(), verbatim: [], total: 0 };
-	const vi = summary.indexOf(`\n${VERBATIM_HEADER}`);
+	// 带上下一行的 total 一起认：正文里就算有同名标题也不会认错
+	const vi = summary.indexOf(`\n${VERBATIM_HEADER}\n<!-- total=`);
 	// 开头的须知都是「> 」引用行，去掉它就是正文
 	const modelPart = (vi >= 0 ? summary.slice(MARKER.length, vi) : summary.slice(MARKER.length)).replace(/^\s*(?:>[^\n]*(?:\n|$))+/, "").trim();
 	const verbatim: VerbatimEntry[] = [];
@@ -329,44 +325,12 @@ export function findPreviousDetails(entries: Array<Record<string, unknown>>): Ch
 /** 追加的那条指令以它开头；也用来认出自己发的分叉请求，不把它当成主对话请求记下来 */
 export const FORK_TAG = "<!-- xbj-compact fork -->";
 
-export interface PromptTemplate {
-	/** 指令正文（{{budget}} 还没换） */
-	body: string;
-	/** Summary 里必须有的标题 */
-	required: string[];
-}
-
-/**
- * 压缩指令模板（扩展目录里的 prompt.md，唯一入口）：
- * 开头可以有 --- 包起来的设置，目前只认 required（必须有的标题，一行一个「- "## 标题"」）；其余是正文。
- */
-export function parsePromptTemplate(raw: string): PromptTemplate {
-	const text = raw.replace(/^\uFEFF/, "");
-	const m = /^---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(text);
-	const required: string[] = [];
-	if (m) {
-		let inRequired = false;
-		for (const line of m[1].split(/\r?\n/)) {
-			if (/^required:\s*$/.test(line)) {
-				inRequired = true;
-				continue;
-			}
-			const item = /^\s+-\s*(.+?)\s*$/.exec(line);
-			if (inRequired && item) required.push(item[1].replace(/^(["'])(.*)\1$/, "$2"));
-			else if (/^\S/.test(line)) inRequired = false;
-		}
-	}
-	return { body: (m ? text.slice(m[0].length) : text).trim(), required };
-}
-
-/** 指令正文：模板正文（{{budget}} 换成预算）+ /compact 带的补充要求 */
-function instructionsFor(input: CheckpointInput, cfg: CompactPromptConfig): { text: string; required: string[] } {
-	const tpl = parsePromptTemplate(input.promptTemplate);
-	if (!tpl.body) throw new Error("压缩指令模板是空的");
-	const text = tpl.body.split("{{budget}}").join(String(cfg.budgetChars));
-	const required = tpl.required;
-	const extra = input.customInstructions?.trim() ? `\n\n补充要求（来自 /compact）：${input.customInstructions.trim()}` : "";
-	return { text: text + extra, required };
+/** 追加的那条用户消息：prompt.md 原样，/compact 带的补充要求接在最后 */
+function instructionFor(input: CheckpointInput): string {
+	const body = input.promptTemplate.trim();
+	if (!body) throw new Error("压缩指令 prompt.md 是空的");
+	const extra = input.customInstructions?.trim();
+	return extra ? `${body}\n\n补充要求（来自 /compact）：${extra}` : body;
 }
 
 /** 程序附加的部分要用的输入 */
@@ -400,8 +364,6 @@ export interface Appendix {
 export interface PreparedRequest extends Appendix {
 	/** 追加在主对话后面的那条指令（系统提示、工具、之前的消息都沿用主对话的） */
 	user: string;
-	/** 校验时必须出现的标题 */
-	required: string[];
 }
 
 export function prepareAppendix(input: AppendixInput, cfg: CompactPromptConfig): Appendix {
@@ -428,8 +390,7 @@ export function prepareAppendix(input: AppendixInput, cfg: CompactPromptConfig):
 
 /** 追加的那条指令，加上程序附加的部分 */
 export function prepareRequest(input: CheckpointInput, cfg: CompactPromptConfig): PreparedRequest {
-	const ins = instructionsFor(input, cfg);
-	return { user: `${FORK_TAG}\n${ins.text}`, required: ins.required, ...prepareAppendix(input, cfg) };
+	return { user: `${FORK_TAG}\n${instructionFor(input)}`, ...prepareAppendix(input, cfg) };
 }
 
 // ---------------------------------------------------------------------------
@@ -572,39 +533,8 @@ export function buildForkBody(
 }
 
 // ---------------------------------------------------------------------------
-// 校验、组装、调用
+// 组装、调用
 // ---------------------------------------------------------------------------
-
-/** 去掉代码围栏和第一个必有标题之前的开场白 */
-export function cleanModelText(text: string, firstHeading = "## 目标"): string {
-	let t = text.trim();
-	t = t.replace(/^```[a-zA-Z]*\n/, "").replace(/\n```\s*$/, "");
-	const i = firstHeading ? t.indexOf(firstHeading) : -1;
-	if (i > 0) t = t.slice(i);
-	return t.trim();
-}
-
-/** 字数口径：中日韩文字 1 个算 1 字，其他字符 3 个算 1 字（英文约一个词 2 字） */
-export function weightedLength(text: string): number {
-	let cjk = 0;
-	let other = 0;
-	for (const ch of text) {
-		const c = ch.codePointAt(0) ?? 0;
-		if ((c >= 0x3000 && c <= 0x9fff) || (c >= 0xf900 && c <= 0xfaff) || (c >= 0xff00 && c <= 0xffef) || c >= 0x20000) cjk++;
-		else other++;
-	}
-	return Math.round(cjk + other / 3);
-}
-
-export function validateModelText(text: string, cfg: CompactPromptConfig, required: string[] = []): string[] {
-	const problems: string[] = [];
-	if (!text.trim()) problems.push("没有输出正文");
-	for (const h of required) if (!text.includes(h)) problems.push(`缺少「${h.replace(/^#+\s*/, "")}」一节`);
-	const len = weightedLength(text);
-	const limit = Math.round(cfg.budgetChars * cfg.budgetSlack);
-	if (len > limit) problems.push(`全文约 ${len} 字，超过上限 ${cfg.budgetChars} 字太多`);
-	return problems;
-}
 
 export function assembleCheckpoint(modelText: string, a: Appendix, fallbackReason?: string): string {
 	return [MARKER, handoffNote(a.docs, fallbackReason), modelText, a.verbatimBlock, a.recordBlock].filter((s) => s).join("\n\n");
@@ -653,7 +583,7 @@ export type CheckpointResult =
 	| { ok: true; summary: string; modelText: string; usage?: UsageLike; details: CheckpointDetails; attempts: number; retryReason?: string }
 	| { ok: false; reason: string; usage?: UsageLike; attempts: number; lastText?: string };
 
-/** 调一次模型；不合格带着问题重试一次；仍不合格就报失败（调用方交回 pi 默认压缩） */
+/** 调一次模型；没跑成（没输出、被截断、调了工具）带着问题重试一次；还不行就报失败（调用方改由 pi 默认压缩写正文） */
 export async function runCheckpoint(callModel: CallModel, req: PreparedRequest, cfg: CompactPromptConfig): Promise<CheckpointResult> {
 	let usage: UsageLike | undefined;
 	let user = req.user;
@@ -665,9 +595,11 @@ export async function runCheckpoint(callModel: CallModel, req: PreparedRequest, 
 		if (reply.stopReason === "error" || reply.stopReason === "aborted") {
 			return { ok: false, reason: `模型调用失败：${reply.errorMessage ?? reply.stopReason}`, usage, attempts: attempt };
 		}
-		const text = cleanModelText(reply.text, req.required[0] ?? "");
+		const text = reply.text.trim();
 		lastText = text;
-		const problems = validateModelText(text, cfg, req.required);
+		// 只看这一轮有没有跑成，不看内容：写什么、多长、分几节都由 prompt.md 说了算
+		const problems: string[] = [];
+		if (!text) problems.push("没有输出正文");
 		if (reply.stopReason === "length") problems.push("输出被截断（撞到输出上限）");
 		if ((reply.toolCalls ?? 0) > 0 || reply.stopReason === "toolUse") problems.push("调用了工具（写 Summary 时不许调工具，只输出文字）");
 		if (!problems.length) {
@@ -686,7 +618,7 @@ export async function runCheckpoint(callModel: CallModel, req: PreparedRequest, 
 			};
 		}
 		reason = problems.join("；");
-		user = `${req.user}\n\n上一次输出的问题：${reason}。请按格式重新输出完整的 Summary。`;
+		user = `${req.user}\n\n上一次输出的问题：${reason}。请重新输出完整的 Summary。`;
 	}
 	return { ok: false, reason, usage, attempts: 2, lastText };
 }
