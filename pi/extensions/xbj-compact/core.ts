@@ -195,6 +195,16 @@ export function splitCheckpoint(summary: string | undefined): {
 	return { ours: true, modelPart, verbatim, total };
 }
 
+/** 屏幕上显示用：把原话那一段折成一行，其余不动。不是本扩展写的 Summary 原样返回 */
+export function foldForDisplay(summary: string): string {
+	if (!summary.startsWith(MARKER)) return summary;
+	const vi = summary.indexOf(`\n${VERBATIM_HEADER}\n<!-- total=`);
+	if (vi < 0) return summary;
+	const ri = summary.lastIndexOf(`\n${RECORD_HEADER}`);
+	const n = splitCheckpoint(summary).verbatim.length;
+	return `${summary.slice(0, vi)}\n> （后面附了你之前说过的 ${n} 条原话，模型看得到，这里不显示）\n${ri > vi ? summary.slice(ri) : ""}`;
+}
+
 /** 单条截断（只对新收的原话做；上一份 Summary 带过来的已经截过） */
 export function capEntry(e: VerbatimEntry, cfg: CompactPromptConfig): VerbatimEntry {
 	return {
@@ -294,6 +304,8 @@ export interface CheckpointDetails {
 		attempts: number;
 		/** 记下的主对话请求之后多出来、按正常格式接上的消息条数（最后一次回复、工具结果……） */
 		appended?: number;
+		/** 没用记下的请求、按当前会话现拼的原因（不影响内容，只是前缀缓存不一定接得上） */
+		cold?: string;
 		/** 写 Summary 这一轮发了几次请求 */
 		steps?: number;
 		/** 这一轮调过的工具（会话记录里没有这一轮，改过什么只在这里查得到） */
@@ -646,7 +658,7 @@ export function addTurnFiles(fileOps: FileOpsLike, files: TurnFiles): FileOpsLik
 }
 
 /** 这一轮跑成了：拼成要存进会话的 Summary 和记录 */
-export function finishSummary(turn: Extract<TurnResult, { ok: true }>, a: Appendix, appended: number): { summary: string; details: CheckpointDetails } {
+export function finishSummary(turn: Extract<TurnResult, { ok: true }>, a: Appendix, how: { appended?: number; cold?: string }): { summary: string; details: CheckpointDetails } {
 	return {
 		summary: assembleCheckpoint(turn.text, a),
 		details: {
@@ -654,7 +666,7 @@ export function finishSummary(turn: Extract<TurnResult, { ok: true }>, a: Append
 				version: 1,
 				verbatimTotal: a.verbatimTotal,
 				attempts: turn.nudges + 1,
-				appended,
+				...how,
 				steps: turn.steps,
 				...(turn.tools.length ? { tools: turn.tools } : {}),
 			},
