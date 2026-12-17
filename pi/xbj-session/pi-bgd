@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""pi-bgd — xbj-session 中央协调器（cron 保活，flock 单例）。
+
+设计（pi/docs/xbj-session-design.md 四项修订之 4）：协调器不是单点故障——
+每个会话的 pi 子进程由各自的 detached bg-broker 持有，pi-bgd 只做三件事：
+
+  - 对账 registry ↔ socket：死会话翻 stopped（可唤醒）、清孤儿 socket
+    文件、stopped 超过 stoppedRetentionDays 的除名（retired）
+  - idle 停止：事件流静默（lastActivity 超时）**且**无 attach 客户端
+    （clients == 0）的会话停掉（stopped，投递即唤醒）；有人正连着看就
+    不停，对全部会话一视同仁（无 keep- 豁免）
+  - 一切读写经 bg_broker.reconcile_registry()：两段式（探活不加锁、
+    翻转加 registry flock），reconcile 期间不阻塞 broker 的心跳刷写
+
+pi-bgd 挂了会话照跑；cron 每分钟拉起一次，已有实例在跑（flock）就立即
+退出。zcc watcher 同款模式（cc/zcc/zcc.py watch）。
+
+用法:
+    pi-bgd watch        常驻循环（cron 保活入口；单例）
+    pi-bgd reconcile    跑一轮对账就退出（手动 / 测试用）
+    pi-bgd status       协调器是否在跑 + 当前会话概况
+
+目录与配置：全部在 $XBJ_SESSION_BROKER_DIR（默认 ~/.pi/agent/xbj-session/，
+env 可整体覆盖做隔离测试）；config.json 的 checkIntervalMinutes 是轮询周期。
+日志：cron 重定向到 <broker_dir>/pi-bgd.log（只在有动作时输出行）。
+"""
+from __future__ import annotations
+
+import fcntl
+import os
+import signal
+import sys
+import time
+from typing import Any
+
+# --- locate the xbj-session package (bg_broker.py: reconcile + registry) -----
+# same resolution as pibg: XBJ_SESSION_PACKAGE_DIR > repo layout next to this
+# script (<repo>/pi/xbj-session/pi-bgd -> <repo>/pi/extensions/xbj-session).
+_here = os.path.dirname(os.path.realpath(__file__))
+_pkg = os.environ.get("XBJ_SESSION_PACKAGE_DIR") or os.path.join(os.path.dirname(_here), "extensions", "xbj-session")
+if not os.path.exists(os.path.join(_pkg, "bg_broker.py")):
+    sys.exit(f"pi-bgd: 找不到 xbj-session 包目录（{_pkg}/bg_broker.py 不存在）；设 XBJ_SESSION_PACKAGE_DIR=<xbj-session 扩展包目录>")
+sys.path.insert(0, _pkg)
+
+import bg_broker as bg  # noqa: E402  (path set above)
+
+
+def lock_path() -> str:
+    return os.path.join(bg.broker_dir(), "pi-bgd.lock")
+
+
+def log(msg: str) -> None:
+    print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] pi-bgd {msg}", flush=True)
+
+
+def one_reconcile(idle_stop: bool = True) -> list[str]:
+    cfg = bg.load_config()
+    actions: list[str] = []
+    bg.reconcile_registry(cfg, idle_stop=idle_stop, actions=actions)
+    return actions
+
+
+def cmd_reconcile() -> int:
+    for line in one_reconcile():
+        log(line)
+    return 0
+
+
+def cmd_status() -> int:
+    running = False
+    try:
+        fh = open(lock_path(), "a")
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fh, fcntl.LOCK_UN)
+        except BlockingIOError:
+            running = True
+        finally:
+            fh.close()
+    except OSError:
+        pass
+    cfg = bg.load_config()
+    reg = bg.load_registry()
+    live = [e for e in reg if not e.get("closedAt") and not e.get("stoppedAt")]
+    stopped = [e for e in reg if not e.get("closedAt") and e.get("stoppedAt")]
+    print(
+        f"watcher: {'running' if running else 'NOT running'}; "
+        f"live {len(live)}, stopped(wakeable) {len(stopped)}; "
+        f"idle 超时 {cfg['idleTimeoutMinutes']}m（无 attach 客户端才停），"
+        f"stopped 保留 {cfg['stoppedRetentionDays']}d，轮询 {cfg['checkIntervalMinutes']}m；"
+        f"目录 {bg.broker_dir()}"
+    )
+    for e in live:
+        idle_s = max(0, (bg.now_ms() - e.get("lastActivity", e.get("spawnedAt", 0))) // 1000)
+        print(f"  live    {e.get('name')} [{e['sessionId']}] idle {idle_s}s clients {e.get('clients', 0)}")
+    for e in stopped[-8:]:
+        print(f"  stopped {e.get('name')} [{e['sessionId']}] {e.get('stoppedReason')}")
+    return 0
+
+
+def cmd_watch() -> int:
+    interval = max(30, int(bg.load_config().get("checkIntervalMinutes", 5)) * 60)
+    os.makedirs(bg.broker_dir(), exist_ok=True)
+    fh = open(lock_path(), "a")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        try:
+            pid = open(lock_path()).read().strip()
+        except OSError:
+            pid = "?"
+        print(f"pi-bgd: another instance is running (pid {pid or '?'}), exiting", flush=True)
+        return 0
+    fh.seek(0)
+    fh.truncate()
+    fh.write(f"{os.getpid()}\n")
+    fh.flush()
+
+    stop = {"flag": False}
+
+    def _on_signal(_signum: int, _frame: Any) -> None:
+        stop["flag"] = True
+
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, _on_signal)
+
+    log(f"watcher started (pid {os.getpid()}), reconcile every {interval}s")
+    try:
+        while not stop["flag"]:
+            try:
+                for line in one_reconcile():
+                    log(line)
+            except Exception as ex:  # noqa: BLE001 — one bad tick must not kill the watcher
+                log(f"reconcile tick failed: {ex!r}")
+            # sleep in short slices so signals stop us promptly
+            deadline = time.time() + interval
+            while not stop["flag"] and time.time() < deadline:
+                time.sleep(min(5, max(0, deadline - time.time())))
+    finally:
+        log("watcher stopped")
+        try:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        fh.close()
+    return 0
+
+
+def main() -> int:
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "watch"
+    if cmd in ("-h", "--help", "help"):
+        print(__doc__)
+        return 0
+    if cmd == "watch":
+        return cmd_watch()
+    if cmd == "reconcile":
+        return cmd_reconcile()
+    if cmd == "status":
+        return cmd_status()
+    sys.exit(f"pi-bgd: 未知命令 {cmd}（watch / reconcile / status）")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

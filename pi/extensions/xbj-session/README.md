@@ -1,0 +1,296 @@
+# xbj-session（施工第 5 步：原生选项全兼容；原名 pi-bg）
+
+设计定稿见 `pi/docs/xbj-session-design.md`（含命名决定与四项修订）。本包实现其中
+「施工顺序」第 1 步（bg-broker + registry + pibg socket 传输）、第 2 步（扩展四
+工具 + zpi 退役 + 安装收口）、第 3 步（`pi --attach` 完全体客户端）、第 4 步
+（`pi` wrapper 默认化 + pi-bgd 中央协调器 + registry flock）与第 5 步（交互续会话
+`-c/--continue`/`--session-id` 也走托管 + `pibg adopt`/`continue` + 前台占用
+检测）；第 1 步报告成文
+时包名还叫 pi-bg（`pi/docs/pi-bg-step1-report.md`，保留原名），本包更名后 env
+前缀 `PI_BG_*` → `XBJ_SESSION_*`、默认目录 `~/.pi/agent/bg` →
+`~/.pi/agent/xbj-session`。第 3 步方案定量见 `pi/docs/xbj-session-step3-plan.md`，
+各步报告见 `pi/docs/xbj-session-step{1,2,3,4}-report.md`（第 1 步为 pi-bg-step1）。
+
+```
+会话进程: pi --mode rpc --session-id <sid>（无头常驻，无 tty）
+   │  由 bg-broker（每会话一个 detached 持有进程，setsid）拉起：
+   │    unix socket $XBJ_SESSION_BROKER_DIR/<sid>.sock（默认 ~/.pi/agent/xbj-session/）
+   │    客户端行 (JSONL) ──直通──> pi stdin
+   │    pi stdout 行 (JSONL) ──广播──> 每个已连接客户端
+   │    子进程归 broker 管：任何 pi 会话 / zellij / shell / CC bash 收尾都不影响
+   ├── 扩展四工具（pi/extensions/xbj-session/index.ts，薄封装 exec pibg）：
+   │    open_session / send_msg / list_session / close_session（无斜杠命令）
+   ├── pibg CLI（CC / shell 入口，pi/xbj-session/pibg；send 支持 target="parent"
+   │    与 --wait 等回复；attach 支持初始消息序列）
+   ├── pi --attach 完全体 ✅：pibg attach → exec attach-client.mjs
+   │    （InteractiveMode + RemoteRuntime，退出即走、会话照跑）
+   ├── pi wrapper 默认化 ✅：裸交互 `pi [消息]` = spawn broker + 立即 attach；
+   │    交互续会话 pi -c / --session-id X / -r（--resume）同走托管（第 5 步 +
+   │    r-fix：在册活着直接进 / 不在册 adopt / 已停唤醒，绝不双开；-r 用自
+   │    家选择器列 cwd 会话 + 托管三态，见 resume-view）
+   │    （zellij 内外任何 tty 同一行为；逃生口 XBJ_SESSION=0 / 旧名 PI_BG=0）
+   └── pi-bgd 中央协调器 ✅：cron 保活 + flock 单例，对账 / idle 停止 /
+        stopped 过期除名（协调器非单点：它死了会话照跑，重启对账自愈）
+```
+
+## 布局
+
+- `bg_broker.py` — bg-broker 本体，**兼共享模块**：registry / config / probe /
+  kill / `reconcile_registry()`（中央协调器 pi-bgd 的核心）都在这里，pibg、
+  扩展四工具、将来的 pi-bgd 全走它。
+- `index.ts` — 扩展四工具。生命周期逻辑不重复实现：工具 exec `pibg`
+  子命令（open_session→new、send_msg→send、list_session→list、
+  close_session→stop），一套实现同时服务 pi 会话、CC 会话和裸 shell。
+- `pi/xbj-session/pibg` — CLI（骨架沿用，传输层 socket）。定位共享模块的
+  顺序：`XBJ_SESSION_PACKAGE_DIR` > 本文件仓库布局相对路径（软链安装亦可）。
+  `attach` 子命令（第 3 步）：解析 registry 目标（stopped 报错）后 exec
+  `attach-client.mjs`（node：`XBJ_SESSION_NODE` > `~/.local/pi-node/bin/node` >
+  PATH），终端被 InteractiveMode 接管；退出即走，broker 与会话不动。
+  第 4 步：`attach <目标> [msgs…]` 依次把 msgs 作为初始 prompt（原生
+  `pi [messages…]` 的 initialMessage/initialMessages 语义）；exec 时注入
+  `XBJ_SESSION_SESSION_ID`/`XBJ_SESSION_DEPTH`/`XBJ_SESSION_BROKER_DIR`，
+  attach 里的 shell（TUI 的 ! 命令）与宿主会话同源（`! pibg send parent …`
+  能解析）。`send` 第 4 步加 `--wait [--timeout S]`：投递后阻塞到目标完成
+  本轮（agent_settled + get_state 无 pending）并带回回复文本，超时返回送达
+  确认。`new` 加 `--print-sid`（机器模式：stdout 只出 sid，pi wrapper 用）。
+  第 5 步：**`continue [--sid X] [msgs…]`**（wrapper 的 -c/--session-id 后
+  端）：解析目标 sid（无 `--sid` = 当前 cwd 最新会话，桶空 = 新开）→
+  `ensure_hosted`（见生命周期节）→ attach；**`adopt [sid] [--name N]`**：
+  把前台 pi 会话收编进登记表（stopped；省略 sid = 当前 cwd 最新），
+  唤醒走 pibg send / pi attach / pi -c（pi agents 只显示运行中，已停不进视图）；`attach`/`wake` 对已停或
+  socket 失联的会话不再报错，自动走 `ensure_hosted` 唤醒（`attach` 对
+  不在册但存在会话文件的目标按 sid 收编）。会话文件定位精确复刻原生
+  session-manager：cwd 转义桶名（`/\:`→`-`、点号下划线原样、两端
+  `--`）、mtime 降序 + header 校验、header.id 精确匹配 + 全局文件名兜底。
+- `pi/xbj-session/attach-client.mjs` — **完全体 attach 客户端**（第 3 步，
+  Node ESM）：宿主 SDK 以绝对路径 import（`XBJ_SESSION_PI_SDK` 可覆盖），
+  `new InteractiveMode(RemoteRuntime)` 复用全部原生 TUI。分四层：本地真
+  services（createAgentSessionServices，与 host 同机同文件）、方法层→RPC
+  命令、getter 层←事件流同步、SessionManager.inMemory←get_entries+
+  entry_appended；message_update 的累积快照由 StreamReconstructor 从
+  message_start+delta 重建；扩展 UI 走 extension_ui_request/response 转发
+  （客户端调 InteractiveMode 同名私有方法渲染）。`--message`（可重复）＝
+  初始消息序列。已知降级面（/tree、/import、/reload、/scoped-models、
+  !cmd 非流式、cycleModel 反向、扩展自定义 footer/header/组件/快捷键）见
+  plan 文档 §一.7；`/export jsonl` 第 4 步改为客户端实现（内存
+  sessionManager 走宿主同一段序列化代码，导出与原生字节同构）。
+- `pi/xbj-session/pi-wrapper` — `~/.local/bin/pi` 启动器（第 4 步定型，
+  第 5 步补续会话）：裸交互 `pi [消息]`（stdin/stdout 均为 tty）=
+  `pibg new --print-sid` 拉 broker 会话（名字默认 cwd 目录名）+
+  `pibg attach` 接管终端，消息依次作初始 prompt；拉起失败回退前台直跑。
+  **交互续会话（第 5 步）也托管**：纯形状 `pi -c`/`pi --session-id X`
+  [+消息]（tty 下、无其他 flag）→ `pibg continue`（`-c` 解析当前 cwd
+  最新会话，规则与原生 findMostRecentSession 一致：cwd 桶 mtime 最新的
+  有效 header；桶空 = 新开）→ 托管 → attach，消息作初始 prompt；纯形状
+  `pi -r`/`--resume`（r-fix）→ `pibg resume`：全屏选择器（`resume-view.mjs`）
+  列当前 cwd 桶的会话（mtime 降序，同原生 current-folder 规则），托管三态
+  标注（● 运行中 / ○ 已停 / · 不在册），选中 → ensure_hosted → attach
+  （pi -c 同款语义）；剩余词作初始消息；非 tty 退化为文本列表；空桶 =
+  空列表（原生 -r 不新建会话）。透传：子命令、非交互 flag
+  （-p/--print/--mode/...）、组合形状（`-c/-r/--session-id` 与其他
+  `--` 前的 dash 参数同现 = 交原生处理 flag/报错）、托管会话内再起 pi、
+  非 tty（管道 = print 模式）、`--` 之前任何 `-` 开头参数。逃生口
+  `XBJ_SESSION=0`（现名）/`PI_BG=0`（旧名兼容）。`--session <id|path>`
+  仍透传（可跨项目 + fork 交互提示，v1 不托管，见已知边界）。
+- `pi/xbj-session/pi-bgd` — 中央协调器（cron 保活，flock 单例）：
+  `watch` 常驻轮询（周期 = config 的 checkIntervalMinutes，下限 30s）、
+  `reconcile` 单轮、`status` 概况。核心全在 bg_broker.reconcile_registry。
+- `pi/xbj-session/resume-view.mjs` — `pi -r` / `pibg resume` 的全屏选择器
+  （r-fix）：纯 UI，零生命周期逻辑——行数据由 pibg 临时文件传入，选中
+  sid 写回另一个临时文件（tty 不落机器可读输出）；↑↓/jk 移动、Enter
+  恢复、q/Esc/Ctrl+C 退出；键解码沿用 agents-view 的合并 chunk 结论。
+- `pi/xbj-session/config.template.json` — 首装写入 `~/.pi/agent/xbj-session/config.json`。
+
+## 工具（所有会话可用，包括后台子会话自己）
+
+| 工具 | 作用 |
+|---|---|
+| `open_session` | 后台开新 pi（broker 托管），任务文本作为首个 prompt **原样投递**（修订 3：不追加任何回报约定）；只记 `parentSid`。嵌套深度受 maxDepth（默认 3）限制，经 `XBJ_SESSION_DEPTH` 逐层 +1 |
+| `send_msg` | 消息投递：目标空闲 = prompt 新一轮，流式中 = steering；**目标已停时自动唤醒**（同 sid 重开，消息作为续跑首个 prompt）。`target="parent"` 经 registry 的 parentSid 解析（`pibg send parent` 同理）。多行消息可用（RPC prompt 不再受按键注入的单行限制）。`waitReply=true` 时投递后阻塞等到目标本轮完成并带回回复文本（超时返回送达确认，不报错） |
+| `list_session` | 对账（reconcile）+ 列出全部会话：运行中（流式/空闲、clients、idle）、任务、恢复句柄；已停会话（可唤醒，最多列 8 条） |
+| `close_session` | 停止会话（SIGTERM broker 进程组，broker+pi 优雅退出）；对已停条目再执行 = 除名。pi 会话文件始终保留 |
+
+无斜杠命令（2026-12-16 用户定：list_session 已覆盖原 /zpi 的职责）。
+
+## socket 协议
+
+纯 JSONL 直通，帧规则与 pi RPC 相同（按 LF 分帧；见 pi 官方 docs/rpc.md）。
+客户端自带 id 关联响应；broker 不解析不改写命令（唯一例外见 bg-first）。
+
+- `--first-prompt`：broker 拉起 pi 后立刻以 `{"id":"bg-first","type":"prompt",…}`
+  投递。pi 通常在客户端连上之前就应答——广播会错过——所以 broker 把应答 ack
+  （success/disposition/error/at）写进 registry 的 `firstPromptAck` 字段，
+  `pibg new` / 唤醒路径轮询 registry 拿确认，不靠抢时机。
+- 广播无回放：晚连的客户端拿不到历史事件（attach 取历史用 get_messages，
+  第 3 步的事）。
+
+## registry / config
+
+都在 `$XBJ_SESSION_BROKER_DIR`（默认 `~/.pi/agent/xbj-session/`，env 可整体
+覆盖，测试即用它隔离）：`registry.json`、`config.json`、`logs/<sid>.log`、
+`<sid>.sock`。写盘全部 tmp+rename 原子写；跨进程按「读-合并-写」更新
+（`update_entry(sid, **fields)`，值 None 删键）。
+
+entry 字段（相对 zpi：**去掉 paneId/tabId/host，新增 socket/parentSid/brokerPid/
+clients/sessionDir/firstPromptAck**）：`sessionId name task cwd model? sessionDir?
+socket parentSid? depth spawnedAt lastActivity brokerPid? clients?
+firstPromptAck? stoppedAt? stoppedReason? wakedAt? closedAt? closedReason?`
+
+config（`pibg` 首次运行生成，模板 `pi/xbj-session/config.template.json`）：
+`idleTimeoutMinutes 60`、`checkIntervalMinutes 5`、`maxDepth 3`、
+`stoppedRetentionDays 14`。**无 keepPrefix**（修订 2：idle 与过期对所有会话
+一致，stopped 可唤醒已覆盖 keep 的诉求）。
+
+## 生命周期语义（自 zpi/index.ts 移植 + 四项修订）
+
+- 停止的会话保留 `stoppedRetentionDays` 天可唤醒，过期 retired（closedAt，
+  不可见不可唤醒）；pi 会话文件永远在磁盘（唤醒 = 同 `--session-id` 重开）。
+- `send` / `send_msg`：先探活（get_state），活着按流式状态投 prompt / steer；
+  已停（或 socket 已死）则唤醒——消息作为首个 prompt。`--wait` 等回复。
+- `stop` / `close_session`：SIGTERM broker 进程组（broker+pi 同组；pi 的 rpc
+  SIGTERM = 优雅关闭）→ entry 转 stopped；对已停条目再 stop = 除名。
+- **任务文本原样投递，不追加任何回报话术**（修订 3）；registry 只记
+  `parentSid`，供 `send_msg(target="parent")` / `pibg send parent` 解析。
+- 对账 / idle 停止 = `reconcile_registry(cfg)`（bg_broker.py）：死 socket 的
+  live 条目翻转 stopped、**idle = 事件流静默（lastActivity 超时）且无 attach
+  客户端（clients==0）才停**、过期退役、孤儿 socket 文件清扫。中央协调器
+  pi-bgd（cron 保活 + flock 单例）按 checkIntervalMinutes 轮询跑它，`pibg
+  list` 顺带跑一遍；协调器死了会话照跑（broker 各自持有子进程），重启后
+  对账自愈。杀进程前先验 `/proc/<pid>/cmdline`（防 pid 复用误杀）。
+- registry 写并发：读-合并-写（`update_entry` / `append_entry`）与
+  reconcile 的整表翻转均持 `<broker_dir>/registry.lock` 的 flock（同进程
+  重入安全）；reconcile 两段式——探活不加锁（慢路径），只在最终
+  读-改-写时持锁，且翻转前复核条件（并发唤醒/活跃不被误停）。
+- close_session 自关：killpg 的 SIGTERM 同样优雅（进程组含自己），只是最后一
+  轮的工具结果可能来不及落盘——正常收尾靠闲置超时回收，不鼓励自关。
+- **托管续会话（第 5 步，ensure_hosted）**：让一个 sid 到「后台托管、socket
+  可连」状态，三分支——在册且活着 → 原样返回（**绝不对同一 sid 起第二个
+  进程**）；在册但已停 / live 标记但 socket 已死 → 唤醒（kill 旧 broker →
+  清 socket 与 stopped 标记 → 同 sid 重开，会话文件全量重载）；不在册 →
+  adopt（登记 stopped entry：cwd 取会话 header、name 取会话名（-n 写的
+  session_info）或目录名）后走唤醒路径，会话文件不存在时 cwd=当前、pi 起
+  来自建（--session-id X 指定新 id 的原生语义）。防双开三层：ensure_hosted
+  的三态判定、`<broker_dir>/hosting.lock` 的进程外互斥（并发两个 pi -c
+  不会双双 spawn）、broker 自身 double-spawn guard 兜底；前台占用检测
+  （foreground_pi_pids）拒绝在「同 cwd 有 wrapper 前台直跑的 pi」时接管。
+
+## env
+
+- `XBJ_SESSION=0`：pi wrapper 逃生口——本次前台直跑真 pi（旧名 `PI_BG=0`
+  等价，zpi 时代存量注入兼容）。
+- `XBJ_SESSION_FG=1`：wrapper 的 real_pi 给前台直跑的 pi 注入的标记——
+  `pibg continue`/`ensure_hosted` 的前台占用检测读 `/proc/<pid>/environ`
+  用它（pi 设 process.title 后 cmdline 里的 flag 不可见；broker 的 pi 带
+  XBJ_SESSION_SESSION_ID 不会被误判）。
+- `XBJ_SESSION_BROKER_DIR`：socket/registry/config/logs 根目录（测试隔离）。
+- `XBJ_SESSION_PI_BIN`：broker 拉起的 pi 命令（默认 `~/.local/bin/pi` wrapper，
+  broker 带 `XBJ_SESSION=0` 让 wrapper 直通）。
+- `XBJ_SESSION_PACKAGE_DIR`：pibg / pi-bgd 定位 bg_broker.py 用。
+- `XBJ_SESSION_PIBG`：扩展 index.ts 定位 pibg 用（默认 `~/.local/bin/pibg`，
+  再退 PATH）。
+- `XBJ_SESSION_NODE`：attach 时用的 node（默认 `~/.local/pi-node/bin/node`）。
+- `XBJ_SESSION_PI_SDK`：attach-client 的宿主 SDK 入口（默认 dist/index.js）。
+- broker 给 pi 子进程注入：`XBJ_SESSION_SESSION_ID` `XBJ_SESSION_PARENT_SID`
+  （有才设）`XBJ_SESSION_DEPTH` `XBJ_SESSION=0` `XBJ_SESSION_BROKER_DIR`；
+  `pibg attach` 给 attach 客户端注入 `XBJ_SESSION_SESSION_ID` /
+  `XBJ_SESSION_DEPTH` / `XBJ_SESSION_BROKER_DIR`（TUI 里 ! shell 与宿主同源）。
+
+## 安装状态（第 2 步起已装机，第 4 步补 pi-bgd）
+
+install.sh 的 xbj-session 段落：config 模板首装写入；`pibg` **软链**到
+`~/.local/bin/pibg`（改仓内代码即时生效）；`pi` wrapper 装为
+`~/.local/bin/pi`（原启动器备份 `pi.fg-legacy`，已存在不覆盖）；pi-bgd
+的 cron 保活行（每分钟，flock 单例，幂等不重复加）。**pibg 与 wrapper
+必须同为 socket 版**：旧 zellij 托管 wrapper + 新 pibg 混装会在交互启动
+路径上挂掉（第 1 步报告的未决问题 1，第 2 步收口）。zpi 扩展已归档
+（`pi/extensions/zpi/index.ts.retired`，pi 不再加载）。
+
+## 测试证据
+
+- 第 1 步（2026-12-16，成文时包名 pi-bg，行为同现版）：干跑（fake pi，0 模型
+  调用，`/tmp/pibg-dry/run-test.sh`）与真跑（真 pi + 真 模型服务 3 次「只回复两个
+  字」，`/tmp/pibg-real-160807/`）全过，详见 `pi/docs/pi-bg-step1-report.md`。
+- 第 2 步（2026-12-16）：隔离目录（`XBJ_SESSION_BROKER_DIR` +
+  `PI_CODING_AGENT_DIR` 临时 agent 目录）跑通四工具闭环 open→send_msg→list→
+  close（fake-pi 干跑全语义 + 真 pi 2 条「只回复两个字」级调用），真
+  `~/.pi/agent/xbj-session` 与旧 zpi registry 全程未动；证据目录与逐项结果见
+  `pi/docs/xbj-session-step2-report.md`。
+- 第 3 步（2026-12-16）：T0 干跑（假 broker + pty 驱动真 TUI，0 模型调用，
+  `/tmp/xbjs-t0/`：启动→发消息→流式重建回复可见×2→/name 映射→Ctrl+C×2
+  退出，退出后假 broker 仍活）+ T3 真跑（隔离 broker 目录 + 真 pi rpc 会话 +
+  真 模型服务 2 条「只回复两个字」，`/tmp/xbjs-t3/`：attach 发消息回复可见→退出
+  后 pibg send 会话照跑（被动 recorder 全程录到事件流）→再 attach 历史两轮
+  可见→`~/.local/bin/pi --attach` 全链路同验）；真 `~/.pi/agent/xbj-session/`
+  全程只有 config.json。逐项证据见 `pi/docs/xbj-session-step3-report.md`。
+- 第 4 步（2026-12-17）：T4 干跑（fake pi，0 模型调用：wrapper 裸交互全链
+  spawn→attach→初始消息→退出、透传矩阵、pi-bgd 对账/idle/孤儿清扫/单例、
+  send --wait 超时与回复、/export jsonl、flock 并发）+ T4 真跑（真 pi + 真
+  模型服务 2 条「只回复两个字」：裸 `pi "…"` pty 全链→退出→pi-bgd idle 停止→
+  send --wait 唤醒带回回复）；证据目录 `/tmp/xbjs-t4/`，逐项结果见
+  `pi/docs/xbj-session-step4-report.md`。
+- 第 5 步（2026-12-17）：干跑矩阵 11 项（透传回归：子命令/逃生口/组合形状
+  `pi -c --version` 等/缺值报错/非 tty 与原生行为逐字节一致/隔离目录零污染）
+  + 真跑（真 pi 恰 2 条「只回复两个字」造两个前台会话，之后全程 0 调用）：
+  `pi -c` 续不在册会话→adopt+唤醒+attach（pty 抓屏历史完整、registry live、
+  broker 的 pi 唯一）；`pi -c` 在册活着→直接 attach（brokerPid 不变）；
+  stop 后 `pi -c`→唤醒（新 brokerPid）；`pi --session-id X` 同验；
+  前台占用拒绝（挂一个透传的前台 pi 后 `pibg continue` 报 pid 拒绝）；
+  `pibg adopt`→`pibg send` 唤醒→attach（第二会话历史完整）；
+  重复 adopt 幂等；`pi -r` 透传选择器 + 退出指路。证据目录 `/tmp/xbjs-t5/`，
+  逐项结果见 `pi/docs/xbj-session-step5-report.md`。
+
+## 已知边界（后续步骤处理）
+
+- **`pi -r/--resume` 托管选择器（r-fix 已实现）**：原生选择器不感知托管态、
+  选完走前台直跑（会话落在托管外）——r-fix 起纯形状 `-r` 走 `pibg resume`：
+  自家选择器（`resume-view.mjs`）列 cwd 桶会话 + 托管三态，选中经
+  ensure_hosted 托管 attach。原生选择器的 All 范围（全机 sessions）、改名 /
+  删除等能力不在其中（做减法：恢复场景用 pi agents / pibg 覆盖）；组合
+  形状（`pi -r -m x`）仍透传原生。
+- **`pi --session <id|path>` 透传（v1 取舍）**：原生语义可跨项目（global
+  匹配 + fork 交互确认），形状最杂；v1 透传，需要续会用 `pi -c`（同 cwd）
+  或 `pibg adopt <sid>` + `pi agents`。
+- **前台占用检测的覆盖面**：只识别「经 wrapper 前台直跑」的 pi
+  （XBJ_SESSION_FG=1）；裸 `node cli.js` / `pi.fg-legacy` 直起的无标记，
+  检测不到（pi 设 process.title 后 cmdline 不可见、无常驻会话文件 fd，
+  Linux 上无可靠途径）。托管侧不双开不受此影响（三态 + hosting.lock +
+  double-spawn guard）。
+- **`pi --session-id X` 指到其他目录的既有会话时收编而非新建**：原生会在
+  当前 cwd 新建同 id 会话；托管版找到全局唯一匹配时 adopt 它（cwd=会话
+  自己的 cwd）——避免产生两份同 id 会话，属有意偏离原生，见设计文档第
+  5 步。
+- **agents-view 的 attach 退出与按键竞争**（xbj-fast2 任务在改）：spawnSync
+  attach-client 期间 agents-view 的 stdin 监听还挂着，偶发按键被两边抢；
+  Enter 进入已停会话若 attach 冷启动慢，Ctrl+C 窗口可能错过。功能链路
+  （唤醒 + 历史）不受影响。
+
+- 广播无回放：attach 客户端取历史走 get_messages/get_entries 初始拉取，中途
+  attach 错过 message_start 时该条流式增量丢弃、等 message_end 终态（T3 已验
+  证重 attach 历史完整）。裸 `pi <消息>` 的首条消息在 attach 后由原生
+  initialMessage 路径提交，不存在这个窗口。
+- attach 客户端降级面（无 RPC 对应，方案文档 §一.7）：**/tree**（leaf 导航
+  是宿主侧状态，明确报错）、**/import**（宿主侧导入，明确报错）、**/reload**
+  （宿主侧扩展重载，明确报错）、/scoped-models（宿主启动参数，客户端只读）、
+  !cmd 非流式（RPC bash 只有终态）、cycleModel 反向（本地快照算）、扩展自
+  定义 footer/header/自定义组件/快捷键/参数补全（host 侧 rpc-mode 本就不
+  转发）；/export jsonl 已客户端实现、/export html 走 RPC。模型切换只经 RPC
+  响应同步（无 model_change 事件，另一客户端切模型本端 footer 不自动刷新，
+  重 attach 即新）。
+- 客户端用 InteractiveMode 的 TS-private 方法（编译后 JS 可达）渲染扩展 UI
+  转发请求：宿主升版改这些私有方法名会静默失效（extension_ui_request 回
+  cancelled，host 侧超时兜底）——升级 pi 后跑一遍 /tmp/xbjs-t0 干跑即可发现。
+- `send_msg` 默认投递即返回；`waitReply` 才等（上限 600s）。等待中目标死了
+  会报错（连接断开），超时则返回送达确认。
+- registry 并发写已 flock（见生命周期节）；唯一不在锁内的是探活期间的瞬时
+  clients 计数（broker 在探活连接/断开时刷写，只影响展示，不影响 idle 判定
+  ——判定读的是探活前的快照）。
+- broker 若被 SIGKILL，pi 子进程可能短暂孤儿（stdout 管道断裂后自行退出）。
+- pi `--session-dir` 显式指定时会话 jsonl 落在该目录顶层（无 workspace 子目录）。
+- 交互（非托管）会话的 parent 不可达问题已随 wrapper 默认化消除：裸交互
+  会话全部经 broker 托管（在 registry、有 parentSid）。残余边界：白名单
+  透传启动（`pi -c` / `--session-id` / `--mode rpc` …）与逃生口
+  `XBJ_SESSION=0` 启动的会话仍非托管，其子会话 `send_msg(target="parent")`
+  得到明确报错（不是静默失败）。
+- 裸 `pi` 在同一目录重复启动：registry 名字相同（默认 cwd 目录名）但 sid
+  不同；名字匹配取第一个 live 条目，精确操作用 sid（wrapper 内部即用 sid
+  attach）。

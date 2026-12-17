@@ -17,10 +17,22 @@
  * identity attributes: ZPI_SESSION_ID (registry-tracked), ZPI_PARENT
  * (spawner pane ref), ZPI_DEPTH (nesting level). Concretely:
  *   - Registry-tracked sessions write an activity heartbeat.
- *   - The idle watchdog runs in every interactive session and closes tracked
- *     panes after config.idleTimeoutMinutes (keep- prefix exempt). Children
- *     report results via zpi_send (the spawn-time task tail says so); there
- *     is deliberately no "done" tool — pane reaping is the watchdog's job.
+ *   - pi-bg hosting: a background session's pi process lives in its own
+ *     detached zellij session (pibg-<sid>, chrome-less config), never in a
+ *     pane of the user's session. Panes only attach as nested viewers, so
+ *     closing a pane, a tab or the whole user session never touches the
+ *     hosted pi. The pibg CLI lets CC sessions and plain shells send /
+ *     attach without zpi.
+ *   - The idle watchdog runs in every interactive session and stops hosted
+ *     sessions after config.idleTimeoutMinutes (keep- prefix exempt; an
+ *     attached viewer counts as activity): the host session is killed and
+ *     the registry entry flips to "stopped" — the session file survives and
+ *     zpi_send / pibg send wake it (new host session, message as the first
+ *     prompt, no viewer). Stopped entries retire after
+ *     stoppedRetentionDays (keep- exempt).
+ *     Children report results via zpi_send (the spawn-time task tail says
+ *     so); there is deliberately no "done" tool — pane reaping is the
+ *     watchdog's job.
  *
  * zellij 0.45.1 facts this code relies on (all verified empirically):
  *   - The CLI reports exit 0 on failure and may print phantom pane ids
@@ -60,6 +72,7 @@ interface ZpiConfig {
 	checkIntervalMinutes: number;
 	keepPrefix: string;
 	maxDepth: number; // 0 = unlimited nesting
+	stoppedRetentionDays: number; // stopped entries stay wakeable this long, then retire (keep- exempt)
 }
 
 const DEFAULT_CONFIG: ZpiConfig = {
@@ -69,6 +82,7 @@ const DEFAULT_CONFIG: ZpiConfig = {
 	checkIntervalMinutes: 5,
 	keepPrefix: "keep-",
 	maxDepth: 3,
+	stoppedRetentionDays: 14,
 };
 
 const ZPI_DIR = path.join(os.homedir(), ".pi", "agent", "zpi");
@@ -95,7 +109,12 @@ interface ZpiEntry {
 	model?: string;
 	spawnedAt: number; // epoch ms
 	lastActivity: number; // epoch ms
-	closedAt?: number;
+	host?: "pane" | "bg"; // "bg" = pi-bg hosting (own detached zellij session); undefined = legacy pane hosting
+	depth?: number; // ZPI_DEPTH recorded at spawn, reused on wake
+	stoppedAt?: number; // pane gone or idle-stopped: process ended, session file survives, wakeable
+	stoppedReason?: string;
+	wakedAt?: number; // last wake via zpi_send
+	closedAt?: number; // retired (expired, or zpi_close on a stopped entry): invisible, not wakeable
 	closedReason?: string;
 }
 
@@ -203,7 +222,12 @@ export function countedPanes(panes: PaneDetail[]): PaneDetail[] {
  * with a fullscreen pane counts as full: adding a pane cancels its fullscreen
  * view (zellij 0.45.1).
  */
-export function pickTab(tabs: TabInfo[], panes: PaneDetail[], maxPerTab: number): number | undefined {
+export function pickTab(
+	tabs: TabInfo[],
+	panes: PaneDetail[],
+	maxPerTab: number,
+	opts?: { onlyPrefix?: string; skipPrefix?: string }, // matched against the base tab name, before any status-plugin suffix
+): number | undefined {
 	const counts = new Map<number, number>();
 	const fullscreen = new Set<number>();
 	for (const p of countedPanes(panes)) {
@@ -211,7 +235,11 @@ export function pickTab(tabs: TabInfo[], panes: PaneDetail[], maxPerTab: number)
 		counts.set(p.tab_id, (counts.get(p.tab_id) ?? 0) + 1);
 		if (p.is_fullscreen) fullscreen.add(p.tab_id);
 	}
-	const sorted = [...tabs].sort((a, b) => a.position - b.position);
+	const base = (n: string) => n.split(" ")[0];
+	const sorted = [...tabs]
+		.filter((t) => (opts?.onlyPrefix ? base(t.name).startsWith(opts.onlyPrefix) : true))
+		.filter((t) => (opts?.skipPrefix ? !base(t.name).startsWith(opts.skipPrefix) : true))
+		.sort((a, b) => a.position - b.position);
 	return sorted.find((t) => !fullscreen.has(t.id) && (counts.get(t.id) ?? 0) < maxPerTab)?.id;
 }
 
@@ -295,12 +323,12 @@ async function runInGrid(zs: string, panes: PaneDetail[], tabId: number, maxPerT
 	return zj(["-s", zs, "run", "--tab-id", String(tabId), ...args]);
 }
 
-/** Next free "agents-N" tab name (tab names may carry a status-plugin suffix, e.g. "agents-2 ✋1"). */
-function nextTabName(tabs: TabInfo[]): string {
+/** Next free "<prefix>-N" tab name (tab names may carry a status-plugin suffix, e.g. "agents-2 ✋1"). */
+function nextTabName(tabs: TabInfo[], prefix = "agents"): string {
 	const taken = new Set(tabs.map((t) => t.name.split(" ")[0]));
-	let n = tabs.length + 1;
-	while (taken.has(`agents-${n}`)) n++;
-	return `agents-${n}`;
+	let n = 1;
+	while (taken.has(`${prefix}-${n}`)) n++;
+	return `${prefix}-${n}`;
 }
 
 async function listTabs(zs: string): Promise<TabInfo[]> {
@@ -370,6 +398,150 @@ async function injectMessage(
 }
 
 // ---------------------------------------------------------------------------
+// zellij hosting (pi-bg): the hosted pi runs in its own detached zellij
+// session (pibg-<sessionId>, created with a chrome-less config dir), never
+// in a pane of the user's session. Panes only attach as nested viewers
+// (ZELLIJ=0 + the same config dir, whose clear-defaults keybinds pass every
+// key through to pi — Ctrl+P included; Ctrl+q detaches), so pane/tab/zellij
+// closure never affects the hosted session. Messaging reuses injectMessage
+// cross-session (zj -s <host> ...), and other agents reach it via zpi_send
+// or the pibg CLI without any viewer attached.
+// ---------------------------------------------------------------------------
+
+const HOST_PREFIX = "pibg-";
+const PI_BIN = path.join(os.homedir(), ".local", "bin", "pi");
+const HOSTCFG_DIR = path.join(ZPI_DIR, "hostcfg"); // ~/.pi/agent/zpi/hostcfg
+
+function hostName(sessionId: string): string {
+	return HOST_PREFIX + sessionId;
+}
+
+/** Materialize the hosting/viewer config dir (no tab/status bars, minimal
+ *  layout, clear-defaults keybinds + Ctrl+q detach). Idempotent. */
+function ensureHostCfg(): void {
+	fs.mkdirSync(path.join(HOSTCFG_DIR, "layouts"), { recursive: true });
+	const cfg = path.join(HOSTCFG_DIR, "config.kdl");
+	if (!fs.existsSync(cfg)) {
+		fs.writeFileSync(
+			cfg,
+			[
+				"// pi-bg hosting/viewer config: no chrome, keys pass through to the hosted pi",
+				'keybinds clear-defaults=true {',
+				"	normal {",
+				'		bind "Ctrl q" { Detach; }',
+				"	}",
+				"}",
+			'default_layout "minimal"',
+				"",
+			].join("\n"),
+		);
+	}
+	const layout = path.join(HOSTCFG_DIR, "layouts", "minimal.kdl");
+	if (!fs.existsSync(layout)) {
+		fs.writeFileSync(layout, "layout {\n\tpane\n}\n");
+	}
+}
+
+/** sh -c-proof single-quoting. */
+function shQuote(arg: string): string {
+	return `'${arg.replaceAll("'", `'\\''`)}'`;
+}
+
+/**
+ * A host session is alive only when its pi pane is really there. Two zombie
+ * states must not read as alive (zellij 0.45.1): a dead client leaves the
+ * session listed "(EXITED - attach to resurrect)", and a dead pane leaves
+ * it listed with NO marker and no panes at all. Both fail the pane check.
+ */
+async function hostAlive(sessionId: string): Promise<boolean> {
+	const r = await zj(["list-sessions", "--no-formatting"]);
+	const name = hostName(sessionId);
+	const line = r.stdout.split("\n").find((l) => l.trim().startsWith(`${name} `) || l.trim() === name);
+	if (!line || line.includes("EXITED")) return false;
+	return (await hostedPaneOf(sessionId)) !== undefined;
+}
+
+/** The hosted session's pi pane (first terminal pane), for message injection. */
+async function hostedPaneOf(sessionId: string): Promise<string | undefined> {
+	const panes = await listPanes(hostName(sessionId));
+	return panes.find((p) => p.type === "terminal")?.id;
+}
+
+/** Remove a host session, live or EXITED leftover (kill-session cannot
+ *  remove an EXITED one; delete-session can). */
+async function killHost(sessionId: string): Promise<boolean> {
+	const sess = hostName(sessionId);
+	await zj(["kill-session", sess]);
+	const gone = async () =>
+		!(await zj(["list-sessions", "--no-formatting"])).stdout
+			.split("\n")
+			.some((l) => l.trim().startsWith(`${sess} `) || l.trim() === sess);
+	if (!(await gone())) await zj(["delete-session", sess]);
+	return gone();
+}
+
+/**
+ * Create the detached zellij session hosting a pi (fresh spawn or wake). The
+ * message rides the argv (the new TUI has no editor to type into yet; argv
+ * delivery can't race startup). The About floating pane is hidden right
+ * away: an attaching viewer would otherwise focus it and swallow keystrokes
+ * (zpi README pitfall). An EXITED leftover of the same name is cleared
+ * first, or attach would resurrect it without the command.
+ */
+async function hostSession(opts: {
+	sessionId: string;
+	name: string;
+	cwd: string;
+	depth?: number;
+	message: string;
+	env?: string[]; // extra KEY=VALUE pairs (ZPI_PARENT …)
+}): Promise<void> {
+	ensureHostCfg();
+	const sess = hostName(opts.sessionId);
+	if (await zellijSessionExists(sess)) {
+		// leftover of a previous run — two zombie shapes (zellij 0.45.1):
+		// panes-dead needs kill-session, client-dead "(EXITED)" needs
+		// delete-session, and both report success on sessions that are not
+		// there. Clear it for real or attach would resurrect a corpse.
+		await zj(["kill-session", sess]);
+		if (await zellijSessionExists(sess)) await zj(["delete-session", sess]);
+		if (await zellijSessionExists(sess)) {
+			throw new Error(`cannot clear leftover host session "${sess}"`);
+		}
+	}
+	// PI_BG=0: the hosted pi is launched through the user's `pi` wrapper
+	// (PI_BIN); without it the wrapper would see $ZELLIJ and try to host again
+	const env = [
+		`ZPI_SESSION_ID=${opts.sessionId}`,
+		`ZPI_DEPTH=${String(opts.depth ?? 1)}`,
+		"PI_BG=0",
+		...(opts.env ?? []),
+	];
+	// a leading @ would make pi treat the message as a file reference; pad it
+	const argvMsg = opts.message.startsWith("@") ? ` ${opts.message}` : opts.message;
+	const cmd = ["/usr/bin/env", ...env, PI_BIN, "--session-id", opts.sessionId, "-n", opts.name, "--", argvMsg];
+	const sh = `cd ${shQuote(opts.cwd)} && exec ${cmd.map(shQuote).join(" ")}`;
+	const r = await zj(["attach", sess, "--create-background", "--", "/bin/sh", "-c", sh], {
+		ZELLIJ_CONFIG_DIR: HOSTCFG_DIR,
+	});
+	if (r.code !== 0) {
+		throw new Error(`zellij attach --create-background "${sess}" failed: ${r.stderr.trim() || "unknown"}`);
+	}
+	for (let i = 0; i < 10 && !(await zellijSessionExists(sess)); i++) {
+		await new Promise((res) => setTimeout(res, 300));
+	}
+	if (!(await zellijSessionExists(sess))) {
+		throw new Error(`host session "${sess}" did not appear`);
+	}
+	await zj(["-s", sess, "action", "hide-floating-panes"]);
+}
+
+/** Pane command that attaches a viewer onto a hosted session. */
+function viewerCmd(sessionId: string): string[] {
+	return ["/usr/bin/env", "ZELLIJ=0", `ZELLIJ_CONFIG_DIR=${HOSTCFG_DIR}`, "zellij", "attach", hostName(sessionId)];
+}
+
+// ---------------------------------------------------------------------------
 // Activity tracking (render subscription + child heartbeat files)
 // ---------------------------------------------------------------------------
 
@@ -434,7 +606,7 @@ function removeHeartbeat(sessionId: string): void {
 	}
 }
 
-/** Periodic reconcile: drop dead panes, close idle ones, keep subscriber fresh. */
+/** Periodic reconcile: stop dead/idle panes (wakeable), retire expired stopped entries, keep subscriber fresh. */
 async function watchdogTick(cfg: ZpiConfig): Promise<void> {
 	const zs = cfg.zellijSession;
 	if (!(await zellijSessionExists(zs))) return;
@@ -444,11 +616,58 @@ async function watchdogTick(cfg: ZpiConfig): Promise<void> {
 	let changed = false;
 
 	for (const e of entries) {
+		// heal bg entries wrongly closed by a still-running pre-bg zpi (its
+		// watchdog only knows pane hosting and marks them "pane gone")
+		if (e.closedAt && e.host === "bg" && (await hostAlive(e.sessionId))) {
+			e.closedAt = undefined;
+			e.closedReason = undefined;
+			changed = true;
+		}
 		if (e.closedAt) continue;
+		if (e.stoppedAt) {
+			// stopped sessions stay wakeable for stoppedRetentionDays, then retire (keep- exempt)
+			if (!e.name.startsWith(cfg.keepPrefix) && now - e.stoppedAt > cfg.stoppedRetentionDays * 86_400_000) {
+				e.closedAt = now;
+				e.closedReason = `stopped > ${cfg.stoppedRetentionDays}d (retired)`;
+				changed = true;
+			}
+			continue;
+		}
+		if (e.host === "bg") {
+			if (!(await hostAlive(e.sessionId))) {
+				// pi exited: the zellij session lingers as an EXITED leftover
+				await zj(["delete-session", hostName(e.sessionId)]);
+				e.stoppedAt = now;
+				e.stoppedReason = "host session gone (pi exited or killed)";
+				removeHeartbeat(e.sessionId);
+				changed = true;
+				continue;
+			}
+			if (e.name.startsWith(cfg.keepPrefix)) continue;
+			// a viewer pane in the main session counts as activity: never stop a
+			// watched session (zellij 0.45.1 list-sessions exposes no attached-
+			// client state, so pane presence is the proxy; direct attaches from
+			// outside zellij are not detectable)
+			const act = panes.some((p) => p.id === e.paneId && p.type === "terminal")
+				? now
+				: Math.max(heartbeatMtime(e.sessionId), e.lastActivity, e.spawnedAt);
+			e.lastActivity = act;
+			if (now - act > cfg.idleTimeoutMinutes * 60_000) {
+				if (await killHost(e.sessionId)) {
+					e.stoppedAt = now;
+					e.stoppedReason = `idle > ${cfg.idleTimeoutMinutes}m (stopped, wakeable)`;
+						removeHeartbeat(e.sessionId);
+						changed = true;
+				}
+			} else {
+				changed = true;
+			}
+			continue;
+		}
 		const alive = panes.find((p) => p.id === e.paneId && p.type === "terminal");
 		if (!alive) {
-			e.closedAt = now;
-			e.closedReason = "pane gone (pi exited or user closed it)";
+			e.stoppedAt = now;
+			e.stoppedReason = "pane gone (pi exited or user closed it)";
 			removeHeartbeat(e.sessionId);
 			changed = true;
 			continue;
@@ -465,8 +684,8 @@ async function watchdogTick(cfg: ZpiConfig): Promise<void> {
 			await zj(["-s", zs, "action", "close-pane", "-p", e.paneId]);
 			const still = (await listPanes(zs)).find((p) => p.id === e.paneId);
 			if (!still) {
-				e.closedAt = now;
-				e.closedReason = `idle > ${cfg.idleTimeoutMinutes}m`;
+				e.stoppedAt = now;
+				e.stoppedReason = `idle > ${cfg.idleTimeoutMinutes}m (stopped, wakeable)`;
 				removeHeartbeat(e.sessionId);
 				changed = true;
 			}
@@ -476,7 +695,7 @@ async function watchdogTick(cfg: ZpiConfig): Promise<void> {
 	}
 
 	if (changed) saveRegistry(entries);
-	const activeIds = entries.filter((e) => !e.closedAt).map((e) => e.paneId);
+	const activeIds = entries.filter((e) => !e.closedAt && !e.stoppedAt && e.host !== "bg").map((e) => e.paneId);
 	restartSubscriber(zs, activeIds);
 }
 
@@ -567,16 +786,26 @@ async function withPlaceLock<T>(fn: () => Promise<T>): Promise<T> {
  * holds no stray default shell — and `--no-focus`, so no attached client is
  * switched to it (a plain new-tab switches them, zellij 0.45.1). zellij's exit
  * codes and printed ids lie, so the result is re-verified with list-panes.
- * Serialized across processes by PLACE_LOCK (withPlaceLock).
+ * Serialized across processes by PLACE_LOCK (withPlaceLock). Placement opts:
+ * tabPrefix restricts candidates to "<prefix>-*" tabs (wakes land in bg-*, see
+ * wakeAgent), skipTabPrefix excludes them (fresh spawns stay out of bg-*).
  */
+export interface PlaceOpts {
+	/** Only "<prefix>-*" tabs are candidates and new tabs get the prefix (wakes → "bg"). */
+	tabPrefix?: string;
+	/** "<prefix>-*" tabs are never candidates (fresh spawns stay out of the bg area). */
+	skipTabPrefix?: string;
+}
+
 export function placePane(
 	zs: string,
 	maxPerTab: number,
 	name: string,
 	cwd: string,
 	cmd: string[],
+	opts?: PlaceOpts,
 ): Promise<{ paneId: string; tabId: number }> {
-	return withPlaceLock(() => placePaneUnlocked(zs, maxPerTab, name, cwd, cmd));
+	return withPlaceLock(() => placePaneUnlocked(zs, maxPerTab, name, cwd, cmd, opts));
 }
 
 async function placePaneUnlocked(
@@ -585,11 +814,15 @@ async function placePaneUnlocked(
 	name: string,
 	cwd: string,
 	cmd: string[],
+	opts?: PlaceOpts,
 ): Promise<{ paneId: string; tabId: number }> {
 	const tabs = await listTabs(zs);
 	const before = await listPanesDetailed(zs);
 	const known = new Set(before.filter((p) => !p.is_plugin).map((p) => p.id));
-	const tabId = pickTab(tabs, before, maxPerTab);
+	const tabId = pickTab(tabs, before, maxPerTab, {
+		onlyPrefix: opts?.tabPrefix,
+		skipPrefix: opts?.skipTabPrefix,
+	});
 
 	if (tabId !== undefined) {
 		const r = await runInGrid(zs, before, tabId, maxPerTab, ["-n", name, "--cwd", cwd, "-c", "--", ...cmd]);
@@ -603,7 +836,7 @@ async function placePaneUnlocked(
 		return { paneId: `terminal_${pane.id}`, tabId };
 	}
 
-	const tabName = nextTabName(tabs);
+	const tabName = nextTabName(tabs, opts?.tabPrefix ?? "agents");
 	const r = await zj([
 		"-s",
 		zs,
@@ -646,30 +879,32 @@ async function openAgent(cfg: ZpiConfig, opts: OpenOptions): Promise<ZpiEntry> {
 	await ensureZellijSession(zs);
 
 	const sessionId = `zpi-${slugify(opts.name)}-${randomSuffix()}`;
-	const piArgs = ["pi", "--session-id", sessionId, "-n", opts.name];
-	if (opts.model) piArgs.push("--model", opts.model);
 	const reportTail = opts.parentRef
 		? '任务完成后用 zpi_send(target="parent") 把最终结果摘要回报派生你的会话；内容较长时先写入文件、在消息里引用路径，需要中途沟通也用它。'
 		: "任务完成后直接给出最终结果摘要即可。";
-	piArgs.push(
-		"--",
-		`${opts.task}\n\n(${reportTail} 本 pane 闲置超时后会自动回收，pi 会话文件保留，可 pi --session-id 恢复。)`,
-	);
+	const message = `${opts.task}\n\n(${reportTail} 本会话后台常驻（独立 zellij 会话托管）：pane 只是查看端，关掉 pane 或整个 zellij 都不影响它；闲置超时后自动停止，再收到 zpi_send 会自动唤醒续跑。)`;
 
-	const envCmd: string[] = [`ZPI_SESSION_ID=${sessionId}`, `ZPI_DEPTH=${String(opts.depth)}`];
+	const env: string[] = [];
 	if (opts.parentRef) {
-		envCmd.push(`ZPI_PARENT=${opts.parentRef}`);
+		env.push(`ZPI_PARENT=${opts.parentRef}`);
 		// 父会话本身是 zpi 会话时，传其 id 让子会话回报时也能读到父心跳（智能中断）
-		if (process.env.ZPI_SESSION_ID) envCmd.push(`ZPI_PARENT_SID=${process.env.ZPI_SESSION_ID}`);
+		if (process.env.ZPI_SESSION_ID) env.push(`ZPI_PARENT_SID=${process.env.ZPI_SESSION_ID}`);
 	}
+	await hostSession({ sessionId, name: opts.name, cwd: opts.cwd, depth: opts.depth, message, env });
 
-	const { paneId, tabId } = await placePane(zs, cfg.maxPanesPerTab, opts.name, opts.cwd, [
-		// absolute path: a PATH shadowing "env" (e.g. a sourced ~/.local/bin/env
-		// path-setup script) would silently swallow the command and kill the pane
-		"/usr/bin/env",
-		...envCmd,
-		...piArgs,
-	]);
+	// viewer pane so the user can watch / take over right away; its failure
+	// never affects the hosted session itself
+	let paneId = "";
+	let tabId = 0;
+	try {
+		const v = await placePane(zs, cfg.maxPanesPerTab, opts.name, opts.cwd, viewerCmd(sessionId), {
+			skipTabPrefix: "bg",
+		});
+		paneId = v.paneId;
+		tabId = v.tabId;
+	} catch {
+		// hosted and working; the result text carries the attach command
+	}
 
 	const entries = loadRegistry();
 	const now = Date.now();
@@ -681,13 +916,46 @@ async function openAgent(cfg: ZpiConfig, opts: OpenOptions): Promise<ZpiEntry> {
 		tabId,
 		cwd: opts.cwd,
 		model: opts.model,
+		depth: opts.depth,
+		host: "bg",
 		spawnedAt: now,
 		lastActivity: now,
 	};
 	entries.push(entry);
 	saveRegistry(entries);
-	lastActivity.set(paneId, now);
-	restartSubscriber(zs, entries.filter((e) => !e.closedAt).map((e) => e.paneId));
+	if (paneId) lastActivity.set(paneId, now);
+	restartSubscriber(zs, entries.filter((e) => !e.closedAt && !e.stoppedAt && e.host !== "bg").map((e) => e.paneId));
+	return entry;
+}
+
+/**
+ * Wake a stopped entry: host a fresh pi for it — same session id, same cwd,
+ * so pi reopens the session file — with the message as the resumed run's
+ * first prompt. No viewer pane: messaging does not need one; attach on
+ * demand (`zellij attach pibg-<sid>` / `pibg attach <name>`). Flips the
+ * entry to live, hosted in its own zellij session (legacy pane-hosted
+ * entries wake into hosting too).
+ */
+async function wakeAgent(entry: ZpiEntry, message: string): Promise<ZpiEntry> {
+	await hostSession({
+		sessionId: entry.sessionId,
+		name: entry.name,
+		cwd: entry.cwd,
+		depth: entry.depth,
+		message,
+	});
+	const now = Date.now();
+	entry.host = "bg";
+	entry.stoppedAt = undefined;
+	entry.stoppedReason = undefined;
+	entry.wakedAt = now;
+	entry.lastActivity = now;
+	entry.paneId = ""; // any old viewer pane died with the old host
+	const entries = loadRegistry();
+	const i = entries.findIndex((e) => e.sessionId === entry.sessionId && !e.closedAt);
+	if (i >= 0) entries[i] = entry;
+	else entries.push(entry);
+	saveRegistry(entries);
 	return entry;
 }
 
@@ -704,12 +972,11 @@ function sanitizeMessage(message: string): string {
 
 function tryFindEntry(entries: ZpiEntry[], target: string): ZpiEntry | undefined {
 	const t = target.trim();
-	const active = entries.filter((e) => !e.closedAt);
-	return (
-		active.find((e) => e.sessionId === t) ??
-		active.find((e) => e.name === t) ??
-		active.find((e) => e.name.startsWith(t))
-	);
+	const live = entries.filter((e) => !e.closedAt && !e.stoppedAt);
+	const stopped = entries.filter((e) => !e.closedAt && e.stoppedAt);
+	const find = (list: ZpiEntry[]) =>
+		list.find((e) => e.sessionId === t) ?? list.find((e) => e.name === t) ?? list.find((e) => e.name.startsWith(t));
+	return find(live) ?? find(stopped);
 }
 
 /**
@@ -741,7 +1008,7 @@ function normalizePaneId(id: string): string {
 
 /** One-line summary of the management domain for error messages. */
 function domainSummary(panes: PaneInfo[], entries: ZpiEntry[]): string {
-	const zsNames = entries.filter((e) => !e.closedAt).map((e) => e.name);
+	const zsNames = entries.filter((e) => !e.closedAt && !e.stoppedAt).map((e) => e.name);
 	const manual = panes
 		.filter((p) => p.type === "terminal" && p.title.startsWith("π - "))
 		.map((p) => p.title.slice(4));
@@ -791,7 +1058,9 @@ async function statusText(cfg: ZpiConfig): Promise<string> {
 	if (!(await zellijSessionExists(zs))) {
 		return `zpi: zellij session "${zs}" is not running`;
 	}
-	const entries = loadRegistry().filter((e) => !e.closedAt);
+	const all = loadRegistry().filter((e) => !e.closedAt);
+	const entries = all.filter((e) => !e.stoppedAt);
+	const stoppedN = all.length - entries.length;
 	const panes = await listPanes(zs);
 	const parts: string[] = [];
 	for (const e of entries) {
@@ -806,7 +1075,7 @@ async function statusText(cfg: ZpiConfig): Promise<string> {
 			parts.push(`◐ ${p.title} (手动)`);
 		}
 	}
-	return `zpi (${zs}): ${parts.join(", ") || "无会话"}`;
+	return `zpi (${zs}): ${parts.join(", ") || "无会话"}${stoppedN ? `；已停 ${stoppedN}（zpi_send 可唤醒）` : ""}`;
 }
 
 async function tidy(cfg: ZpiConfig): Promise<string> {
@@ -820,13 +1089,14 @@ async function tidy(cfg: ZpiConfig): Promise<string> {
 	const actions: string[] = [];
 	const now = Date.now();
 
-	// 1. Reconcile: mark entries whose pane disappeared.
+	// 1. Reconcile: mark entries whose pane disappeared (stopped = wakeable).
 	for (const e of entries) {
-		if (!e.closedAt && !panes.some((p) => p.id === e.paneId && p.type === "terminal")) {
-			e.closedAt = now;
-			e.closedReason = "pane gone (detected during tidy)";
+		if (e.closedAt || e.stoppedAt) continue;
+		if (!panes.some((p) => p.id === e.paneId && p.type === "terminal")) {
+			e.stoppedAt = now;
+			e.stoppedReason = "pane gone (detected during tidy)";
 			removeHeartbeat(e.sessionId);
-			actions.push(`标记 "${e.name}" 已关闭（pane 不存在）`);
+			actions.push(`标记 "${e.name}" 已停止（pane 不存在，可唤醒）`);
 		}
 	}
 
@@ -834,7 +1104,7 @@ async function tidy(cfg: ZpiConfig): Promise<string> {
 	// Tabs are never closed: the zellij session is shared (user / cc/zcc panes
 	// live there too), so a tab without zpi panes is someone else's, and a tab
 	// zpi opened closes by itself with its last close-on-exit pane.
-	const active = entries.filter((e) => !e.closedAt);
+	const active = entries.filter((e) => !e.closedAt && !e.stoppedAt);
 	const activeIds = new Set(active.map((e) => e.paneId));
 	const detailed = countedPanes(await listPanesDetailed(zs));
 	// Group by the tab each pane is in now, not the one recorded at spawn: a pane
@@ -913,7 +1183,7 @@ export default function (pi: ExtensionAPI) {
 		name: "zpi_send",
 		label: "向 zpi 会话发消息",
 		// 只留调用契约；智能中断/steering 机制见 injectMessage 注释与 README——模型无参数可控它，无需预付
-		description: "向另一个 pi 会话投递消息（目标运行中也能送达生效）。单行投递，长内容先写文件、只引用路径。",
+		description: "向另一个 pi 会话投递消息（目标运行中立即生效；已停会话自动唤醒续跑后送达）。单行投递，长内容先写文件、只引用路径。",
 		promptSnippet: "向其他 pi 会话投递消息",
 		parameters: Type.Object({
 			target: Type.String({
@@ -962,14 +1232,41 @@ export default function (pi: ExtensionAPI) {
 				const zs = cfg.zellijSession;
 				const entries = loadRegistry();
 				const entry = tryFindEntry(entries, t);
-				const panes = await listPanes(zs);
+				let panes: PaneInfo[] | null = null; // fetched lazily: hosted targets must not require the main zellij session
+				const getPanes = async () => (panes ??= await listPanes(zs));
+				if (entry?.host === "bg") {
+					const pane = await hostedPaneOf(entry.sessionId);
+					if (pane && (await hostAlive(entry.sessionId))) {
+						await injectMessage(hostName(entry.sessionId), pane, message, { sessionId: entry.sessionId });
+						entry.lastActivity = Date.now();
+						saveRegistry(entries);
+						return {
+							content: [
+								{ type: "text", text: `已送达 "${entry.name}"（zellij ${hostName(entry.sessionId)}）。` },
+							],
+						};
+					}
+					// stopped (or host lost): wake headless and deliver
+					const woken = await wakeAgent(entry, message);
+					return {
+						content: [
+							{
+								type: "text",
+								text: `"${woken.name}" 已唤醒（后台续跑，无查看端），消息已作为本轮首个提示送达。查看/接手: zellij attach ${hostName(woken.sessionId)}`,
+							},
+						],
+					};
+				}
 				if (entry) {
-					if (!panes.some((p) => p.id === entry.paneId && p.type === "terminal")) {
+					const alive = (await getPanes()).some((p) => p.id === entry.paneId && p.type === "terminal");
+					if (!alive) {
+						// legacy pane-hosted entry whose pane died: wake it into a host session
+						const woken = await wakeAgent(entry, message);
 						return {
 							content: [
 								{
 									type: "text",
-									text: `Pane ${entry.paneId} of "${entry.name}" no longer exists. The pi session file survives; resume with: pi --session-id ${entry.sessionId}`,
+									text: `"${woken.name}" 已唤醒（后台续跑，无查看端），消息已作为本轮首个提示送达。查看/接手: zellij attach ${hostName(woken.sessionId)}`,
 								},
 							],
 						};
@@ -979,7 +1276,7 @@ export default function (pi: ExtensionAPI) {
 					saveRegistry(entries);
 					return { content: [{ type: "text", text: `已送达 "${entry.name}" (${entry.paneId})。` }] };
 				}
-				const manual = findManualPiPane(panes, t);
+				const manual = findManualPiPane(await getPanes(), t);
 				if (!manual) {
 					return {
 						content: [
@@ -1015,16 +1312,24 @@ export default function (pi: ExtensionAPI) {
 		async execute() {
 			const zs = cfg.zellijSession;
 			const entries = loadRegistry();
-			const active = entries.filter((e) => !e.closedAt);
+			const active = entries.filter((e) => !e.closedAt && !e.stoppedAt);
 			const exists = await zellijSessionExists(zs);
-			if (!exists) {
-				return { content: [{ type: "text", text: `zellij session "${zs}" 未运行。` }] };
-			}
-			const panes = await listPanes(zs);
+			const panes = exists ? await listPanes(zs) : [];
 			const lines: string[] = [];
+			// hosted sessions run with or without a pane showing them
+			const hosted = active.filter((e) => e.host === "bg");
+			for (const e of hosted) {
+				const alive = await hostAlive(e.sessionId);
+				const viewer = panes.find((p) => p.id === e.paneId && p.type === "terminal");
+				lines.push(
+					`- ${e.name} [zpi·bg${alive ? "" : "·dead?"}·idle ${formatDuration(entryIdleMs(e))}${viewer ? ` 查看=${e.paneId}` : " 无查看端"}] session=${e.sessionId} zellij=${hostName(e.sessionId)}`,
+					`  task: ${taskPreview(e.task)}`,
+				);
+			}
+			const viewerIds = new Set(hosted.map((e) => e.paneId).filter(Boolean));
 			for (const p of panes) {
-				if (p.type !== "terminal") continue;
-				const e = active.find((x) => x.paneId === p.id);
+				if (p.type !== "terminal" || viewerIds.has(p.id)) continue;
+				const e = active.find((x) => x.host !== "bg" && x.paneId === p.id);
 				if (e) {
 					lines.push(
 						`- ${e.name} [zpi·idle ${formatDuration(entryIdleMs(e))}] pane=${e.paneId} tab=${e.tabId} session=${e.sessionId}`,
@@ -1038,10 +1343,23 @@ export default function (pi: ExtensionAPI) {
 					lines.push(`- [其他] pane=${p.id} title="${p.title}"`);
 				}
 			}
-			const text =
-				lines.length > 0
-					? [`zellij session: ${zs}`, ...lines].join("\n")
-					: `zellij session "${zs}" 里当前没有会话。`;
+			const stopped = entries
+				.filter((e) => !e.closedAt && e.stoppedAt)
+				.sort((a, b) => (b.stoppedAt ?? 0) - (a.stoppedAt ?? 0));
+			if (stopped.length) {
+				lines.push(`已停（zpi_send 投递即唤醒续跑；保留 ${cfg.stoppedRetentionDays} 天，keep- 豁免）:`);
+				for (const e of stopped.slice(0, 8)) {
+					lines.push(
+						`- ${e.name} [停了 ${formatDuration(Date.now() - (e.stoppedAt ?? 0))}] session=${e.sessionId}`,
+						`  task: ${taskPreview(e.task)}`,
+					);
+				}
+				if (stopped.length > 8) lines.push(`  …另有 ${stopped.length - 8} 个已停会话`);
+			}
+			const header = exists
+				? `zellij session: ${zs}`
+				: `zellij session "${zs}" 未运行（已停会话仍可唤醒）。`;
+			const text = lines.length > 0 ? [header, ...lines].join("\n") : `${header} 当前没有会话。`;
 			return { content: [{ type: "text", text }] };
 		},
 	});
@@ -1092,18 +1410,18 @@ export default function (pi: ExtensionAPI) {
 					depth: myDepth + 1,
 				});
 				const zs = cfg.zellijSession;
+				const attach = `zellij attach ${hostName(entry.sessionId)}`;
 				const lines = [
-					`已开启 agent "${entry.name}"：zellij ${zs}，tab ${entry.tabId}，pane ${entry.paneId}，pi 会话 ${entry.sessionId}（嵌套深度 ${myDepth + 1}）。`,
-					`任务已下发，子会话立即开始工作。`,
+					`已开启 agent "${entry.name}"：后台 zellij 会话 ${hostName(entry.sessionId)}（pi 会话 ${entry.sessionId}，嵌套深度 ${myDepth + 1}）${entry.paneId ? `，查看端已开在 zellij ${zs} tab ${entry.tabId} pane ${entry.paneId}` : "，查看端未开"}。`,
+					`任务已下发，子会话立即开始工作。关掉查看端 pane 或整个 zellij 都不影响它。`,
 					``,
 					`给用户：`,
-					`- 观察并接手: zellij attach ${zs} （pane 标题即 "${entry.name}"，Ctrl+p d 可挂起离开）`,
-					`- 只读观察: zellij watch ${zs}`,
-					`- 若 pane 已被回收，可恢复: pi --session-id ${entry.sessionId}`,
+					`- 观察/接手: ${entry.paneId ? `zellij attach ${zs}（pane "${entry.name}"），或任意终端 ${attach}` : attach}`,
+					`- 若会话已停止，zpi_send(target="${entry.name}") 即唤醒续跑（或 pi --session-id ${entry.sessionId} 手动恢复）`,
 				];
 				lines.push(
 					``,
-					`可用 zpi_send(target="${entry.name}") 向它发消息${ref ? "；它完成任务后会用 zpi_send 回报本会话" : ""}。pane 闲置 ${cfg.idleTimeoutMinutes} 分钟后自动回收（keep- 前缀豁免），pi 会话文件保留可恢复。`,
+					`可用 zpi_send(target="${entry.name}") 向它发消息${ref ? "；它完成任务后会用 zpi_send 回报本会话" : ""}；其他 CC 会话或 shell 用 pibg send ${entry.name} "<消息>"。闲置 ${cfg.idleTimeoutMinutes} 分钟自动停止（keep- 豁免，attach 着不算闲置），保留 ${cfg.stoppedRetentionDays} 天，期间投递即唤醒。`,
 				);
 				return { content: [{ type: "text", text: lines.join("\n") }] };
 			} catch (err) {
@@ -1132,15 +1450,64 @@ export default function (pi: ExtensionAPI) {
 			const t = params.target.trim();
 			const entries = loadRegistry();
 			const entry = tryFindEntry(entries, t);
-			const panes = await listPanes(zs);
-			let paneId: string | undefined;
-			if (entry) {
-				if (!panes.some((p) => p.id === entry.paneId && p.type === "terminal")) {
+			if (entry?.host === "bg") {
+				if (!(await hostAlive(entry.sessionId))) {
+					// already stopped: closing again retires the entry for good
+					entry.closedAt = Date.now();
+					entry.closedReason = "retired via zpi_close (was stopped)";
+					removeHeartbeat(entry.sessionId);
+					saveRegistry(entries);
 					return {
 						content: [
 							{
 								type: "text",
-								text: `Pane ${entry.paneId} of "${entry.name}" 已不存在；会话文件可恢复: pi --session-id ${entry.sessionId}`,
+								text: `"${entry.name}" 本已停止，现已除名（不再出现在列表、不可唤醒；pi 会话文件仍在磁盘: pi --session-id ${entry.sessionId}）。`,
+							},
+						],
+					};
+				}
+				if (process.env.ZPI_SESSION_ID === entry.sessionId) {
+					// closing our own hosted session: graceful shutdown, the host
+					// session dies with the pi process
+					entry.stoppedAt = Date.now();
+					entry.stoppedReason = "self-closed via zpi_close";
+					removeHeartbeat(entry.sessionId);
+					saveRegistry(entries);
+					const shutdown = (ctx as { shutdown?: () => void }).shutdown;
+					if (typeof shutdown === "function") shutdown.call(ctx);
+					return { content: [{ type: "text", text: "已请求优雅关闭本会话。" }] };
+				}
+				const killed = await killHost(entry.sessionId);
+				if (!killed) {
+					return { content: [{ type: "text", text: `停止 "${entry.name}" 失败（zellij 会话仍在）。` }] };
+				}
+				entry.stoppedAt = Date.now();
+				entry.stoppedReason = "stopped via zpi_close";
+				removeHeartbeat(entry.sessionId);
+				saveRegistry(entries);
+				return {
+					content: [
+						{
+							type: "text",
+							text: `已停止 "${entry.name}"（后台进程结束，各查看端 pane 会自行关闭）。会话保留：zpi_send(target="${entry.name}") / pibg send ${entry.name} 唤醒续跑，或 pi --session-id ${entry.sessionId} 手动恢复。`,
+						},
+					],
+				};
+			}
+			const panes = await listPanes(zs);
+			let paneId: string | undefined;
+			if (entry) {
+				if (!panes.some((p) => p.id === entry.paneId && p.type === "terminal")) {
+					// already stopped: closing again retires the entry for good
+					entry.closedAt = Date.now();
+					entry.closedReason = "retired via zpi_close (was stopped)";
+					removeHeartbeat(entry.sessionId);
+					saveRegistry(entries);
+					return {
+						content: [
+							{
+								type: "text",
+								text: `"${entry.name}" 本已停止，现已除名（不再出现在列表、不可唤醒；pi 会话文件仍在磁盘: pi --session-id ${entry.sessionId}）。`,
 							},
 						],
 					};
@@ -1161,9 +1528,9 @@ export default function (pi: ExtensionAPI) {
 			// Closing our own pane: go through graceful shutdown instead.
 			const own = process.env.ZELLIJ_PANE_ID ? normalizePaneId(process.env.ZELLIJ_PANE_ID) : null;
 			if (own && paneId === own) {
-				if (entry && !entry.closedAt) {
-					entry.closedAt = Date.now();
-					entry.closedReason = "self-closed via zpi_close";
+				if (entry && !entry.closedAt && !entry.stoppedAt) {
+					entry.stoppedAt = Date.now();
+					entry.stoppedReason = "self-closed via zpi_close";
 					removeHeartbeat(entry.sessionId);
 					saveRegistry(entries);
 				}
@@ -1178,9 +1545,9 @@ export default function (pi: ExtensionAPI) {
 			if (still) {
 				return { content: [{ type: "text", text: `关闭 pane ${paneId} 失败（pane 仍在）。` }] };
 			}
-			if (entry && !entry.closedAt) {
-				entry.closedAt = Date.now();
-				entry.closedReason = "closed via zpi_close";
+			if (entry && !entry.closedAt && !entry.stoppedAt) {
+				entry.stoppedAt = Date.now();
+				entry.stoppedReason = "stopped via zpi_close";
 				removeHeartbeat(entry.sessionId);
 				saveRegistry(entries);
 			}
@@ -1189,7 +1556,7 @@ export default function (pi: ExtensionAPI) {
 					{
 						type: "text",
 						text: entry
-							? `已关闭 "${entry.name}"。之后可用 pi --session-id ${entry.sessionId} 恢复。`
+							? `已停止 "${entry.name}"（pane 已关、进程结束）。会话保留：zpi_send(target="${entry.name}") 唤醒续跑，或 pi --session-id ${entry.sessionId} 手动恢复。`
 							: `已关闭手动会话 pane ${paneId}。`,
 					},
 				],

@@ -1,0 +1,6 @@
+{
+	"idleTimeoutMinutes": 60,
+	"checkIntervalMinutes": 5,
+	"maxDepth": 3,
+	"stoppedRetentionDays": 14
+}

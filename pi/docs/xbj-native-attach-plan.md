@@ -1,0 +1,197 @@
+# xbj-native-attach 设计稿：attach 扩展化（真 pi 进程承载）
+
+2026-12-17，会话 xbj-native-attach。目标：`pi attach` 不再 exec 手搓宿主
+attach-client.mjs，而是起**真 pi 进程**（dist/cli.js），xbj-session 插件在
+进程内接管——连 broker socket、把 IM 的会话运行时换成 RPC 背书的
+RemoteRuntime。本地扩展原生加载与渲染：/seen 全屏 UI、自定义键位、footer、
+压缩块等全部走 pi 自己的代码路径。用户核心要求：**不想再漏**。
+
+阶段 1 只读核验已完成，本稿是结论 + 实施方案 + 风险与限制清单。
+
+## 一、三个核验点的结论（全部实测）
+
+### 1. 扩展内做「会话热切换」——可行，但有一个硬约束
+
+机制：扩展工厂是 **await 的**（`loader.js:561 await factory(load.api)`，
+runner 在 createRuntime 闭包内、IM 构造**之前**调它）→ 异步工厂里
+`await import(SDK)` 拿到 InteractiveMode 类，一次性 patch
+`InteractiveMode.prototype.run`：origRun 之前把 `im.runtimeHost` 换成
+RemoteRuntime。IM 的全部 session 访问都走 `this.runtimeHost` / `this.session`
+动态 getter（`interactive-mode.js:441,453`），换属性即换世界。
+IM.run() 开头才 init()（rebind/subscribe/render 全在后面），所以 swap 点
+干净。
+
+**硬约束（实测踩到）**：官方 bin 是 `dist/bundle/cli.js` ——自包含打包，
+里面的 InteractiveMode 与扩展 `import dist/index.js` 拿到的**不是同一个类**
+（bundle 内是独立模块图；实测补丁打上不生效）。**客户端 pi 必须走
+`dist/cli.js`**（169 字节转发入口：setupCli + main），它与 dist/index.js
+共享同一 Node ESM 模块注册表——实测补丁互通、标题换成标记串、flag 时序
+factory→run 间隔 35ms。pibg attach 改为 exec
+`node <pkg>/dist/cli.js --no-session …`（不经 wrapper，无递归）。
+
+swap 后必须补两件事（构造器把状态建在旧 runtime 上）：
+- 重注册回调：`remoteRuntime.setBeforeSessionInvalidate(() =>
+  im.resetExtensionUI())`、`setRebindSession(rebind…)`（镜像
+  `interactive-mode.js:461-467` 构造器原文）；
+- 重建 footer：构造器 `new FooterComponent(this.session, …)` 捕获了本地
+  session，swap 后重造一个挂回 footerContainer，否则 footer 统计永远停在
+  本地空会话。
+
+`--no-session` 交互模式实测：`createSessionManager`（main.js:326）对
+noSession 返回 `SessionManager.inMemory`——不落任何会话文件（pty 实测
+agentdir/sessions 为空），且交互模式容忍无 model（main.js 只在非 interactive
+因无 model 退出）。给内存管理器补 `sessionFile` 字段（persist=false 不会
+写盘）可让 shutdown 的 "To resume this session" 提示与 /session 显示对齐。
+
+### 2. 扩展双载角色切分——host 全量 / client 显示面，不喂事件
+
+- **host 侧**（`pi --mode rpc`，现状不变）：模型、工具执行、全部事件
+  钩子、压缩、捕获（what-model-sees 的 before_provider_request）、
+  xbj-compact。host 的 ui.* 调用继续经 extension_ui_request 转发
+  （ExtensionUiRelay 原样迁移）。
+- **client 侧**（`pi --no-session` + 接管）：**真 ExtensionRunner**（本地
+  扩展原生加载）——斜杠命令（真 handler + 真 ctx）、select/confirm/input/
+  editor/notify、**custom 全屏 overlay**（/seen 直接活）、自定义
+  footer/header/编辑器组件、markdown transformer、tool 渲染器、自动补全、
+  `ui.onTerminalInput`（← 退出的公开 API 通道）。
+- **关键切分：wire 事件只进 IM listener，不进 client runner.emit**。
+  RPC 线转发的是 session listener 事件全集（`rpc-mode.js:240-241`），但
+  handler 类事件（before_*、tool_call/result、message_end 改写）若灌进
+  client runner，mutating 扩展会双跑（xbj-compact 会在客户端再压一次）。
+  不喂事件 = 捕获/钩子类扩展在 client 侧静默（数据在 host，见限制清单）。
+- **工具去重**：client 模式工厂只做接管、**不注册四工具**（无本地模型，
+  本来也不会被调；不注册则彻底无双载）。
+- **runner 复用与重指**：client 的 RemoteAgentSession.extensionRunner =
+  本地 session 的真 runner；`runner.sessionManager` 重指远程内存管理器
+  （ctx.sessionManager 看到真条目、真 sid）；`bindExtensions` 转发 IM 的
+  uiContext/actions 并 emit `session_start`（reason: "resume"）。
+- **bindCore actions 重绑到 RPC**：setModel/setThinkingLevel/
+  setSessionName/sendMessage/sendUserMessage（扩展命令里调 pi.* 时落到
+  远端）；appendEntry/setLabel/setActiveTools/refreshTools 无 RPC，客户端
+  no-op（限制清单）。
+- **/reload 客户端语义**：沿用 xbj_reload（broker 原地重启 host pi）+
+  本地 services reload + resync；resync 里重建本地 runner（reload 后工厂
+  重跑，attach 分支需幂等跳过二次 patch）。
+- **shutdown 保真**：RemoteRuntime.dispose 时对 client runner emit
+  session_shutdown（扩展收尾语义对齐原生）。
+
+### 3. `pi attach` 进程形状
+
+```
+pi attach <target>            （用户）
+ └ wrapper: exec pibg attach  （现状路由，不动）
+    └ pibg attach: ensure_hosted（现状）→ exec:
+        node <pkg>/dist/cli.js --no-session [无位置参数]   cwd=<会话目录>
+        env: XBJ_SESSION_ATTACH_SOCKET=<sock>   ← 接管开关（无此变量=普通 pi）
+             XBJ_SESSION_ATTACH_SID / _NAME / _MESSAGES(JSON)
+             XBJ_SESSION_SESSION_ID / _DEPTH / _BROKER_DIR（!cmd shell 身份，现状）
+             PI_OFFLINE=1（现状兜底）
+```
+
+- 不落新会话文件（--no-session，实测）；
+- 不进 registry / 不 spawn broker（attach 只连既有 socket；防双开三层
+  机制在 pibg 层原样保留）；
+- 初始消息：首条注入 `im.options.initialMessage`（run() 开头才解构，
+  swap 时注入时机正好），其余经 RPC follow_up 预排队（沿用 attach-client
+  语义：prompt 在 disposition 即返回，交给 IM 的 initialMessages 循环会
+  撞流式降级 steering）；
+- IM 退出（←/Ctrl+D/Ctrl+C×2//quit）：exit(0) 劫持 → runAgentsView()
+  进程内转 agents 列表（CC 同款）→ q/Esc 真退。agents-view 的 Enter →
+  `attach()`（新客户端模块导出，直接 new IM + RemoteRuntime——复用迁移
+  后的 attach-client 核心；此时进程内二次加载扩展，一次性成本）。
+
+## 二、模块布局（阶段 2）
+
+```
+pi/extensions/xbj-session/
+  index.ts            # 工厂：attach 分支（幂等）→ takeover；否则四工具（现状）
+  client/             # 从 attach-client.mjs 迁入（模块化，.mjs 原生 ESM）
+    takeover.mjs      #   patch IM.run + swap runtimeHost + 重建 footer + 重注册回调
+    attach.mjs        #   attach(opts)（agents-view 宿主路径直接 new IM）+ preload
+    rpc.mjs           #   RpcConnection（原样）
+    remote-session.mjs#   RemoteAgentSession/RemoteRuntime/StreamReconstructor
+                      #   （原样 + extensionRunner 真_runner 重指/bindCore 重绑）
+    relay.mjs         #   ExtensionUiRelay（原样）
+pi/xbj-session/
+  attach-client.mjs   # 退役为薄转发（exec 或 import 新模块），保留一个过渡期
+  agents-view.mjs     # import 改指新模块（行为不变）
+  pibg                # cmd_attach 改 exec dist/cli.js（SDK 路径解析：
+                      #   XBJ_SESSION_PI_CLI > <pkg>/dist/cli.js）
+  pi-wrapper          # 无改动（attach 路由已在 pibg）
+```
+
+兼容清单全部保留：← agents（宿主+standalone 两路径）、Ctrl+R 改名、
+Ctrl+X 强停、q/Esc <300ms（键所有权状态机原样）、PI_OFFLINE 空串兜底、
+防双开 ensure_hosted、pi -c/-r 托管语义（wrapper/pibg 层不动）、
+唤醒语义、/export jsonl 客户端实现、压缩 resync、/reload（xbj_reload）。
+
+## 三、风险与限制清单（如实交付给用户）
+
+**架构性限制（与影子客户端时代一致或略优）**：
+1. /tree：视图可用（内存管理器有全树）；**导航（navigateTree）无 RPC**，
+   不支持——与现状一致。
+2. /import：不支持（无 RPC）。
+3. !cmd（RPC bash）：只有终态输出，无流式。
+4. cycleModel 反向：本地快照算前一个再 set_model。
+5. 客户端扩展动作面：appendEntry / setLabel / setActiveTools /
+   refreshTools 落 no-op（无 RPC 等价物）。
+6. what-model-sees：/seen 全屏视图在客户端**能弹**（本次修复的主目标），
+   但捕获数据在 host 内存 + host 会话目录磁盘；客户端 store 为空会提示
+   「尚无捕获」。可选跟进（小改 our extension）：空 store 时从磁盘快照
+   目录（persistDir）加载 host 落盘的快照——先不做，列为后续项。
+7. 事件不进 client runner：依赖事件驱动刷新的扩展 UI 在客户端不自动更新
+   （host 侧 setStatus/setWidget/notify 仍经转发生效）。
+
+**新引入的风险（本次改造特有）**：
+8. **双入口依赖**：客户端必须 dist/cli.js（bundle 内类不同实例，实测）。
+   pi 升级若去掉 dist 源码只留 bundle，接管会在启动即失效——对拍脚本
+   （takeover 自检）会兜住，升级跑一遍对拍即可。
+9. takeover 依赖 SDK 内部形状（runtimeHost 属性、prototype.run、footer
+   重建、构造器回调注册原文）。pi 版本升级可能移动这些——对拍脚本兜底，
+   升级时核对 `interactive-mode.js` 构造器段落。
+10. 进程内 ← 后再 Enter：扩展第二次加载（新 services/runner），内存多一份；
+    正确性无影响（旧 IM 已 stop、旧 runner 孤儿不接事件）。
+11. jiti 内动态 import 的模块身份依赖 Node ESM URL 语义（稳定 API）。
+
+## 四、验收：保真度对拍清单（可重跑脚本）
+
+脚本 `pi/xbj-session/parity-check`（python3，隔离目录）：
+- 环境：`PI_CODING_AGENT_DIR=<tmp>` + `XBJ_SESSION_BROKER_DIR=<tmp>` +
+  fake-pi（本地 HTTP 假 模型服务：openai-completions 端点，回放固定增量流，
+  models.json 指向它）——**不烧真额度**；真 pi 预算 ≤2 条「只回复两个字」
+  冒烟（模型服务 真端点各一条，验 provider 链路）。
+- 两臂：arm-A = 原生 pi（fake provider，前台直跑）、arm-B = 托管 pi
+  （broker+RPC host）+ 原生 attach 客户端。同一组 pty 驱动脚本逐项操作，
+  屏幕输出/落盘产物逐项对比。
+- 能力面枚举（来源：IM 命令表 + ExtensionUIContext 全方法 + 键位表）：
+  - 斜杠命令：/help /new /resume /switch /fork /tree(视图) /export jsonl
+    /export html /compact /model /thinking /scoped-models /settings
+    /hotkeys /changelog /theme /login /agents(视图侧) /session /name
+    /quit /bug /reload；扩展命令：/seen（全屏）/seen diff、/memory 类
+    （如有）
+  - 扩展 UI：select / confirm / input / editor / notify / setStatus /
+    setWidget / setTitle / set_editor_text / custom 全屏 overlay /
+    custom inline / setFooter / setHeader（host 侧经转发 vs client 侧本地）
+  - 消息流：消息渲染（text/thinking/toolCall/toolResult）、流式重建、
+    steering 队列显示、queue_update、aborted 轮、自动重试标记
+  - 压缩：手动 /compact 的 [compaction] 块、footer 统计跳变、
+    auto-compaction 开关
+  - footer：模型名、token 累计、上下文占用百分比、队列徽标、git 分支、
+    扩展 status、自动压缩标记
+  - 编辑器：多行、粘贴折叠、自动补全（斜杠/skill/路径）、bash 模式 !cmd、
+    keybindings.json 自定义键（外部编辑器 Ctrl+\）、上下历史
+  - 退出：←（空编辑器）→ agents 视图 <300ms、Ctrl+D、Ctrl+C×2、/quit
+  - 会话操作：/switch、/fork、/new（经 RPC 的 switch/fork/new_session）
+  - 键位所有权：退出后立即 q 之类连击（agents-view 状态机回归）
+- 判定：逐项 PASS / FAIL / KNOWN-UNSUPPORTED（§三 清单）；全 PASS +
+  KNOWN 清单经用户确认 = 交付。报告落 `pi/docs/xbj-native-attach-parity.md`。
+
+## 五、施工顺序（阶段 2）
+
+1. `client/` 模块迁移（新文件，不碰 attach-client.mjs/agents-view.mjs
+   ——**动这两个文件前必须等 xbj-r-fix 交付**，它正在改同两个文件）；
+2. index.ts 加 attach 分支（幂等）+ pibg attach 改 exec dist/cli.js
+   （XBJ_SESSION_ATTACH_* 注入）；
+3. agents-view / attach-client 切换到新模块（r-fix 交付后）；
+4. parity-check 脚本 + 两臂跑全绿 + 真 pi 2 条冒烟；
+5. 报告（设计结论 → 实施摘要 → 对拍结果表）回报 parent。

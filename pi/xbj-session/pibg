@@ -1,0 +1,1232 @@
+#!/usr/bin/env python3
+"""pibg — talk to xbj-session background pi sessions over unix sockets, from
+anywhere (Claude Code sessions, cron, a raw shell): send / list / stop /
+new / attach.
+
+Each background session is a headless `pi --mode rpc --session-id <sid>`
+process held by its own detached bg-broker (pi/extensions/xbj-session/
+bg_broker.py, setsid, no tty, no zellij). The broker serves
+$XBJ_SESSION_BROKER_DIR/<sid>.sock (default ~/.pi/agent/xbj-session/<sid>.sock);
+client lines are forwarded verbatim to pi stdin, pi's JSONL event stream is
+broadcast to every connected client — the sender and (from step 3 on) an
+attach client can be connected at the same time.
+
+Registry & config: $XBJ_SESSION_BROKER_DIR/registry.json + config.json
+(XBJ_SESSION_BROKER_DIR overrides both, for tests). Lifecycle semantics ported
+from zpi/index.ts: stopped sessions stay wakeable for stoppedRetentionDays,
+`send` wakes them with the message as the first prompt, `stop` on a stopped
+entry retires it, the pi session file always survives (wake = same
+--session-id). The task text is delivered verbatim — no reporting
+boilerplate is appended (怎么让子会话回报是派活方 prompt 自己的事);
+only parentSid is recorded, for send_msg(target="parent") resolution
+(`send parent <msg>` resolves it the same way from the CLI).
+
+The same lifecycle is what the xbj-session extension tools (open_session /
+send_msg / list_session / close_session) exec — this CLI is the single
+implementation, also usable by CC sessions and plain shells.
+
+Usage:
+    pibg list
+    pibg new [opts] <task...>             # spawn a broker (registered bg session)
+    pibg send [--wait [--timeout S]] <name|sessionId|parent> <message...>
+                                          # stopped sessions wake on send;
+                                          # --wait blocks for the reply (timeout returns)
+    pibg stop <name|sessionId>            # kill pi + entry -> stopped
+    pibg rename <name|sessionId> <new-name>
+                                          # 重命名登记表条目（agents-view 的
+                                          #   Ctrl+R 走这里；活的会话顺带
+                                          #   set_session_name 同步 pi 显示名，
+                                          #   已停的唤醒时经 -n 自动对齐）
+    pibg attach <name|sessionId> [msgs...] # attach 完全体 TUI（退出即走，会话照跑；
+                                          #   msgs 依次作为初始 prompt，wrapper 默认化用它；
+                                          #   stopped / 不在册的会话 id 自动唤醒或收编托管）
+    pibg continue [--sid X] [msgs...]     # pi -c / --session-id 的托管续会话：解析目标
+                                          #   （无 --sid = 当前 cwd 最新会话，原生
+                                          #   findMostRecentSession 同规则；桶空 = 新开）
+                                          #   → 托管（在册活着直接用，不在册 adopt，
+                                          #   已停唤醒）→ attach；msgs 作初始 prompt
+    pibg resume [msgs...]                # pi -r / --resume 的托管续会话：全屏选择器
+                                          #   列出当前 cwd 的会话（含托管状态：运行中 /
+                                          #   已停 / 不在册），选中 → ensure_hosted →
+                                          #   attach（同 continue 语义）；非 tty 列文本
+                                          #   表；msgs 作初始 prompt
+    pibg adopt [sid] [--name N]           # 把前台 pi 会话收编进登记表（stopped，
+                                          #   pibg send / pi attach 唤醒（pi agents 只显示运行中）；省略 sid
+                                          #   = 当前 cwd 最新会话）
+"""
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import itertools
+import json
+import os
+import re
+import select
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any
+
+# --- locate the xbj-session package (bg_broker.py: broker + registry helpers) ----
+# 1) XBJ_SESSION_PACKAGE_DIR env; 2) repo layout next to this script
+# (<repo>/pi/xbj-session/pibg -> <repo>/pi/extensions/xbj-session, also works
+# through a symlinked install); else fail loudly.
+_here = os.path.dirname(os.path.realpath(__file__))
+_pkg = os.environ.get("XBJ_SESSION_PACKAGE_DIR") or os.path.join(os.path.dirname(_here), "extensions", "xbj-session")
+if not os.path.exists(os.path.join(_pkg, "bg_broker.py")):
+    sys.exit(f"pibg: 找不到 xbj-session 包目录（{_pkg}/bg_broker.py 不存在）；设 XBJ_SESSION_PACKAGE_DIR=<xbj-session 扩展包目录>")
+sys.path.insert(0, _pkg)
+
+import bg_broker as bg  # noqa: E402  (path set above)
+
+HOME = os.path.expanduser("~")
+
+
+def die(msg: str) -> None:
+    sys.exit(f"pibg: {msg}")
+
+
+# ---------------------------------------------------------------------------
+# Socket client (JSONL over the broker's unix socket; responses correlated
+# by id, broadcast events interleaved — buffer strictly on LF, see rpc.md)
+# ---------------------------------------------------------------------------
+
+
+class SockClient:
+    def __init__(self, path: str, connect_timeout: float = 2.0):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(connect_timeout)
+        self.sock.connect(path)
+        self.buf = b""
+        self.n = 0
+
+    def close(self) -> None:
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+    def send(self, obj: dict[str, Any]) -> None:
+        self.sock.sendall((json.dumps(obj, ensure_ascii=False) + "\n").encode())
+
+    def readline(self, timeout: float) -> bytes | None:
+        """One complete LF-terminated line, or None on timeout. EOF raises."""
+        deadline = time.time() + timeout
+        while b"\n" not in self.buf:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                return None
+            r, _, _ = select.select([self.sock], [], [], remaining)
+            if not r:
+                return None
+            chunk = self.sock.recv(65536)
+            if chunk == b"":
+                raise ConnectionError("broker closed the connection (session stopped?)")
+            self.buf += chunk
+        nl = self.buf.find(b"\n")
+        line, self.buf = self.buf[: nl + 1], self.buf[nl + 1 :]
+        return line
+
+    def request(self, cmd: dict[str, Any], timeout: float) -> dict[str, Any]:
+        """Send a command, skip broadcast events, return its response."""
+        self.n += 1
+        cid = cmd.pop("id", None) or f"pibg-{os.getpid()}-{self.n}"
+        cmd["id"] = cid
+        self.send(cmd)
+        while True:
+            line = self.readline(timeout)
+            if line is None:
+                raise TimeoutError(f"no response to {cmd.get('type')} within {timeout:.0f}s")
+            obj = json.loads(line)
+            if obj.get("id") == cid and obj.get("type") == "response":
+                return obj
+
+
+def connect_wait(path: str, timeout: float = 20.0) -> SockClient:
+    """Poll-connect until the broker's socket appears and accepts (wake/new)."""
+    deadline = time.time() + timeout
+    while True:
+        if bg.socket_alive(path):
+            return SockClient(path, connect_timeout=2.0)
+        if time.time() >= deadline:
+            raise TimeoutError(f"{path} did not come up within {timeout:.0f}s")
+        time.sleep(0.2)
+
+
+def probe(entry: dict[str, Any], timeout: float = 3.0) -> dict[str, Any] | None:
+    """Live check + state for a live-marked entry (bg.probe_socket)."""
+    path = entry.get("socket") or bg.socket_path_for(entry["sessionId"])
+    return bg.probe_socket(path, timeout)
+
+
+def drop_socket_file(path: str) -> None:
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def wait_socket_alive(path: str, timeout: float) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if bg.socket_alive(path):
+            return True
+        time.sleep(0.2)
+    return False
+
+
+# ---------------------------------------------------------------------------
+# 原生 pi 会话文件定位——精确复刻 dist/core/session-manager.js：
+#   getDefaultSessionDirPath（cwd 转义成桶名，点号/下划线原样）、
+#   findMostRecentSession（桶内 .jsonl 按 mtime 降序，第一个 header 有效者）、
+#   findById（桶内 header.id 精确匹配）。--session-id 的「当前桶找不到就新建」
+#   语义也照此：只在册检查和文件查找时兜底全局（见 find_session_file_by_sid）。
+# ---------------------------------------------------------------------------
+
+
+def agent_dir() -> str:
+    """pi 的 agent 目录（原生 getAgentDir：--agent-dir 启动时也只是设这个 env）。"""
+    return os.environ.get("PI_CODING_AGENT_DIR") or os.path.join(HOME, ".pi", "agent")
+
+
+def bucket_dir_for(cwd: str) -> str:
+    """cwd → <agentDir>/sessions/<桶名>。原生转义：去首斜杠后 [/\:]→"-"，
+    两端包 "--"，点号、下划线原样保留（--cwd-路径连字符化--）。"""
+    safe = "--" + re.sub(r"[/\\:]", "-", os.path.abspath(cwd).lstrip("/")) + "--"
+    return os.path.join(agent_dir(), "sessions", safe)
+
+
+def read_session_header(path: str) -> dict[str, Any] | None:
+    """会话文件头部若干行内找 type=="session" 条目（正常文件就在第一行；
+    无 header 的损坏文件返回 None，调用方跳过——同原生 discovery 语义）。"""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for _ in range(8):
+                line = f.readline()
+                if not line:
+                    return None
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(obj, dict) and obj.get("type") == "session":
+                    return obj
+    except OSError:
+        return None
+    return None
+
+
+def read_session_name(path: str) -> str | None:
+    """会话名：-n/--name 在启动时写的 session_info 条目（文件头部）。"""
+    name: str | None = None
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in itertools.islice(f, 16):
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(obj, dict) and obj.get("type") == "session_info" and obj.get("name"):
+                    name = str(obj["name"])  # 头部最后一个为准（越写越新）
+    except OSError:
+        return None
+    return name
+
+
+def sid_of_filename(fn: str) -> str | None:
+    """"<ISO时间戳>_<sid>.jsonl" → sid。时间戳里 : 和 . 都被原生替换成 -，
+    不含 "_"，所以按第一个 "_" 切分（sid 本身允许含 _）。"""
+    if not fn.endswith(".jsonl"):
+        return None
+    stem = fn[: -len(".jsonl")]
+    _, sep, sid = stem.partition("_")
+    return sid if sep and sid else None
+
+
+def find_session_file_by_sid(sid: str, cwd: str) -> str | None:
+    """按 sid 找会话文件：先当前 cwd 桶（原生 findById 同域），再全
+    sessions/ 按文件名后缀兜底（adopt 的通用入口；--session-id 指到别的
+    目录的会话时也走这里——原生会新建同 id 会话，我们选择收编既有的，
+    语义见设计文档第 5 步）。文件名命中后仍读 header 校验 id。"""
+    d = bucket_dir_for(cwd)
+    try:
+        for fn in sorted(os.listdir(d)):
+            if not fn.endswith(".jsonl"):
+                continue
+            p = os.path.join(d, fn)
+            h = read_session_header(p)
+            if h and h.get("id") == sid:
+                return p
+    except OSError:
+        pass
+    root = os.path.join(agent_dir(), "sessions")
+    try:
+        for bucket in sorted(os.listdir(root)):
+            bd = os.path.join(root, bucket)
+            if not os.path.isdir(bd):
+                continue
+            for fn in sorted(os.listdir(bd)):
+                if sid_of_filename(fn) != sid:
+                    continue
+                p = os.path.join(bd, fn)
+                h = read_session_header(p)
+                if h and h.get("id") == sid:
+                    return p
+    except OSError:
+        pass
+    return None
+
+
+def find_latest_session_file(cwd: str) -> str | None:
+    """当前 cwd 桶里 mtime 最新的有效会话文件（原生 findMostRecentSession：
+    .jsonl 按 mtime 降序，第一个 header 可解析者；不做 cwd 过滤——桶本来
+    就是这个 cwd 的）。"""
+    d = bucket_dir_for(cwd)
+    try:
+        files = [
+            (os.stat(os.path.join(d, fn)).st_mtime, fn)
+            for fn in os.listdir(d)
+            if fn.endswith(".jsonl")
+        ]
+    except OSError:
+        return None
+    for _mtime, fn in sorted(files, reverse=True):
+        p = os.path.join(d, fn)
+        if read_session_header(p) is not None:
+            return p
+    return None
+
+
+def _argv_of(pid: int) -> list[str]:
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return [a for a in f.read().decode(errors="replace").split("\0") if a]
+    except OSError:
+        return []
+
+
+def foreground_pi_pids(target_cwd: str) -> list[int]:
+    """目标 cwd 里有没有「经 wrapper 前台直跑」的 pi 进程（正开着该目录的
+    会话）：读 /proc/<pid>/environ——pi 启动后设 process.title='pi'，
+    cmdline 里的 flag 全被抹掉，只能走 environ（wrapper 的 real_pi 注入
+    XBJ_SESSION_FG=1）。占用者 = environ 有该标记 + 没有
+    XBJ_SESSION_SESSION_ID（broker 的 pi / attach 客户端里的 shell 带
+    它，是合法持有者）+ cmdline 首 token 是 pi（排除继承标记的 bash /
+    python 子进程）+ cwd 匹配。
+    局限：不经 wrapper 直起的 pi（裸 node cli.js、pi.fg-legacy）无标记，
+    检测不到——设计文档写明；托管侧的不双开由 hosting.lock、registry
+    三态与 broker 的 double-spawn guard 兜底。"""
+    holders: list[int] = []
+    me = os.getpid()
+    target = os.path.realpath(target_cwd)
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return holders
+    for name in names:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid == me:
+            continue
+        try:
+            with open(f"/proc/{pid}/environ", "rb") as f:
+                env = f.read().decode(errors="replace").split("\0")
+        except OSError:
+            continue
+        if "XBJ_SESSION_FG=1" not in env:
+            continue
+        if any(v.startswith("XBJ_SESSION_SESSION_ID=") and len(v) > len("XBJ_SESSION_SESSION_ID=") for v in env):
+            continue  # broker 的 pi / attach 会话里的 shell：合法持有者
+        argv = _argv_of(pid)
+        if not argv or argv[0] != "pi":
+            continue  # 继承了标记的子进程（bash / ! shell 起的命令等）
+        try:
+            if os.path.realpath(f"/proc/{pid}/cwd") != target:
+                continue
+        except OSError:
+            continue
+        holders.append(pid)
+    return holders
+
+
+@contextlib.contextmanager
+def hosting_lock():
+    """串行化同一时刻的托管拉起（continue/attach 的唤醒与 adopt 首拉）：
+    锁内完成「探活 → kill 旧 broker → spawn → socket 就绪」，两个 pi -c
+    同时到达时后者出锁即见活会话，不会双双 spawn（broker 的 double-spawn
+    guard 之外再加一层进程外互斥；与 registry.lock 分开，避免嵌套死锁）。"""
+    os.makedirs(bg.broker_dir(), exist_ok=True)
+    fh = open(os.path.join(bg.broker_dir(), "hosting.lock"), "a")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+    finally:
+        fh.close()
+
+
+def ensure_hosted(sid: str, *, name: str | None = None, cwd: str | None = None) -> dict[str, Any]:
+    """让 sid 处于「后台托管、socket 可连」状态，返回（活的）entry：
+      - 在册且活着 → 原样返回（绝不对同一 sid 起第二个进程）
+      - 在册但已停 / live 标记但 socket 已死 → 唤醒路径（cmd_wake 顺序：
+        kill 旧 broker → 清 socket 与 stopped 标记 → 同 sid 重开，
+        会话文件全量重载）
+      - 在册但已除名（closedAt，stop×2 / reconcile retire）→ 复活那一条
+        （清 closedAt/closedReason，revive_entry）——绝不追加重复条：broker
+        与 update_entry 按 next(sessionId==sid) 命中，重复条会让唤醒永远
+        摸到旧除名条而失败；定时任务 job 跑完即停+除名，--followup /
+        pi attach 要能再打开
+      - 不在册 → adopt：登记 stopped entry（cwd 取会话 header 的 cwd，
+        name 取会话名或目录名）后走同一条唤醒路径；会话文件不存在时
+        cwd=当前、name=目录名（--session-id X 指定新 id 的原生语义：pi
+        起来后自建会话文件）
+    前台占用（foreground_pi_pids：同 cwd 有 wrapper 前台直跑的 pi）直接
+    拒绝：双进程写同一会话文件会分叉。"""
+    # 占用检测以「目标会话的 cwd」为准：在册取 entry（含已除名——复活
+    # 不换 cwd），不在册取会话 header（文件在别的目录时，占着它的前台
+    # pi 也在那个 cwd）
+    reg = bg.load_registry()
+    e_pre = next((x for x in reg if x.get("sessionId") == sid), None)
+    if e_pre is not None:
+        check_cwd = e_pre.get("cwd") or os.getcwd()
+    else:
+        p = find_session_file_by_sid(sid, cwd or os.getcwd())
+        h = read_session_header(p) if p else None
+        check_cwd = (h or {}).get("cwd") or cwd or os.getcwd()
+    holders = foreground_pi_pids(check_cwd)
+    if holders:
+        die(f"会话 {sid} 所在目录（{check_cwd}）有前台 pi 进程（pid {' '.join(map(str, holders))}）正开着；先退出它再续（双进程写同一会话文件会分叉）")
+    with hosting_lock():
+        reg = bg.load_registry()
+        e = next((x for x in reg if x.get("sessionId") == sid), None)
+        if e is not None and e.get("closedAt"):
+            # 已除名：复活那一条（锁内），不追加——见 docstring
+            e = bg.revive_entry(sid) or e
+        if e is not None and not e.get("stoppedAt") and probe(e) is not None:
+            return e  # 活着：直接 attach，不碰进程
+        if e is None:
+            path = find_session_file_by_sid(sid, cwd or os.getcwd())
+            if path is not None:
+                h = read_session_header(path) or {}
+                e_cwd = h.get("cwd") or cwd or os.getcwd()
+                e_name = name or read_session_name(path) or os.path.basename(e_cwd.rstrip("/")) or sid
+            else:
+                e_cwd = os.path.abspath(cwd or os.getcwd())
+                e_name = name or os.path.basename(e_cwd.rstrip("/")) or sid
+            now = bg.now_ms()
+            e = {
+                "sessionId": sid,
+                "name": e_name,
+                "task": "adopted foreground session",
+                "cwd": e_cwd,
+                "depth": 0,
+                "socket": bg.socket_path_for(sid),
+                "spawnedAt": now,
+                "lastActivity": now,
+                "stoppedAt": now,
+                "stoppedReason": "adopted from foreground",
+            }
+            bg.append_entry(e)
+        # 唤醒（cmd_wake 的顺序）：kill 可能抱死 socket 的旧 broker → 清标记
+        # → 同 sid 重开（pi 从会话文件全量重载上下文）
+        sock_path = e.get("socket") or bg.socket_path_for(sid)
+        bg.kill_broker(sid)
+        drop_socket_file(sock_path)
+        now = bg.now_ms()
+        bg.update_entry(
+            sid,
+            stoppedAt=None,
+            stoppedReason=None,
+            wakedAt=now,
+            lastActivity=now,
+            socket=sock_path,
+            firstPromptAck=None,
+        )
+        e.update(stoppedAt=None, socket=sock_path)
+        bg.spawn_broker(e, first_prompt=None)  # 空闲启动：消息走 attach 的初始 prompt
+        if not wait_socket_alive(sock_path, 20.0):
+            die(f"托管拉起后 socket 未就绪（{sock_path}）；状态: pibg list")
+        reg = bg.load_registry()
+        return next((x for x in reg if x.get("sessionId") == sid), None) or e
+
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+
+def ensure_config() -> dict[str, Any]:
+    cfg = bg.load_config()
+    if not os.path.exists(bg.config_path()):
+        bg.save_config(cfg)
+    return cfg
+
+
+def fmt_idle(ms: int) -> str:
+    s = max(0, (bg.now_ms() - ms) // 1000)
+    if s < 60:
+        return f"{s}s"
+    m = s // 60
+    if m < 60:
+        return f"{m}m"
+    return f"{m // 60}h{m % 60}m"
+
+
+def task_preview(task: str) -> str:
+    s = " ".join(str(task).split())
+    return s[:48] + "…" if len(s) > 48 else s
+
+
+def cmd_list(_rest: list[str]) -> None:
+    cfg = ensure_config()
+    # central-coordinator core (future pi-bgd; also heals the registry on
+    # every listing): retire expired stopped entries, flip dead sockets to
+    # stopped, stop idle sessions — uniformly, no keep- exemption
+    reg, _changed = bg.reconcile_registry(cfg)
+    now = bg.now_ms()
+    live: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    stopped: list[dict[str, Any]] = []
+    for e in reg:
+        if e.get("closedAt"):
+            continue
+        if e.get("stoppedAt"):
+            stopped.append(e)
+        else:
+            live.append((e, {}))
+    # fresh state for display (reconcile just probed; this second probe is
+    # cheap and keeps isStreaming/messageCount current)
+    live = [(e, bg.probe_socket(e.get("socket") or bg.socket_path_for(e["sessionId"])) or {}) for e, _ in live]
+
+    lines = []
+    for e, st in live:
+        busy = "流式中" if st.get("isStreaming") else "空闲"
+        lines.append(
+            f"- {e['name']} [bg 运行中·{busy}·clients {e.get('clients', 0)}·idle {fmt_idle(e.get('lastActivity', e.get('spawnedAt', 0)))}]"
+            f" session={e['sessionId']}"
+        )
+        if e.get("task"):
+            lines.append(f"  task: {task_preview(e['task'])}")
+    if stopped:
+        stopped.sort(key=lambda x: x.get("stoppedAt", 0), reverse=True)
+        lines.append(f"已停（pibg send 投递即唤醒续跑；保留 {cfg['stoppedRetentionDays']} 天）:")
+        for e in stopped[:8]:
+            days = (now - e.get("stoppedAt", now)) // 86_400_000
+            lines.append(f"- {e['name']} [停了 {days}d] session={e['sessionId']}")
+            if e.get("task"):
+                lines.append(f"  task: {task_preview(e['task'])}")
+        if len(stopped) > 8:
+            lines.append(f"  …另有 {len(stopped) - 8} 个已停会话")
+    print("\n".join(lines) if lines else "当前没有后台会话。")
+
+
+def slugify(text: str) -> str:
+    s = "".join(c if ("a" <= c <= "z" or "A" <= c <= "Z" or c.isdigit()) else "-" for c in text)
+    return s.strip("-")[:16] or "pi"
+
+
+def default_name(task: str) -> str:
+    first = next((w for w in task.split() if not w.startswith("-")), "")
+    return slugify(first)
+
+
+def cmd_new(rest: list[str]) -> None:
+    cfg = ensure_config()
+    args, task_words = parse_opts(
+        rest,
+        ["--name", "--cwd", "--model", "--session-dir", "--parent-sid", "--depth"],
+        flags=["--brief", "--print-sid"],
+    )
+    brief = "--brief" in args
+    print_sid = "--print-sid" in args
+    task = " ".join(task_words).strip()
+    my_depth = int(os.environ.get("XBJ_SESSION_DEPTH") or 0)
+    if int(cfg["maxDepth"]) > 0 and my_depth >= int(cfg["maxDepth"]):
+        die(f"已达到嵌套上限（当前深度 {my_depth}，maxDepth={cfg['maxDepth']}）；调整 {bg.config_path()} 的 maxDepth（0 = 不限）")
+    name = (args.get("--name") or default_name(task)).strip() or "pi"
+    cwd = os.path.abspath(args.get("--cwd") or os.getcwd())
+    if not os.path.isdir(cwd):
+        die(f"cwd 不存在: {cwd}")
+    sid = "pibg-" + time.strftime("%m%d%H%M%S") + "-" + slugify(name) + "-" + os.urandom(2).hex()
+    now = bg.now_ms()
+    entry: dict[str, Any] = {
+        "sessionId": sid,
+        "name": name,
+        "task": task[:200],
+        "cwd": cwd,
+        "depth": int(args.get("--depth") or my_depth + 1),
+        "socket": bg.socket_path_for(sid),
+        "spawnedAt": now,
+        "lastActivity": now,
+    }
+    if args.get("--model"):
+        entry["model"] = args["--model"]
+    if args.get("--session-dir"):
+        entry["sessionDir"] = os.path.abspath(args["--session-dir"])
+    parent = args.get("--parent-sid") or os.environ.get("XBJ_SESSION_SESSION_ID") or ""
+    if parent:
+        entry["parentSid"] = parent
+
+    bg.append_entry(entry)  # locked append: a concurrent reconcile can't drop the new session
+    bg.spawn_broker(entry, first_prompt=task or None)
+    if print_sid:  # machine mode (pi wrapper): only the sid on stdout, errors on stderr
+        try:
+            if task:
+                ack = wait_first_ack(sid, timeout=60.0)
+                if not ack.get("success"):
+                    raise RuntimeError(f"prompt rejected: {ack.get('error')}")
+            else:
+                wait_ready(entry, timeout=30.0)
+        except Exception as ex:  # noqa: BLE001 — spawn failed, clean up and report
+            bg.kill_broker(sid)
+            drop_socket_file(entry["socket"])
+            bg.update_entry(sid, stoppedAt=bg.now_ms(), stoppedReason=f"new failed: {ex}")
+            die(f"broker 已拉起但未就绪（{ex}）")
+        print(sid)
+        return
+
+    if task:
+        try:
+            ack = wait_first_ack(sid, timeout=60.0)
+        except TimeoutError as ex:
+            bg.kill_broker(sid)
+            drop_socket_file(entry["socket"])
+            bg.update_entry(sid, stoppedAt=bg.now_ms(), stoppedReason=f"new failed: {ex}")
+            die(f"broker 已拉起但首个 prompt 未确认（{ex}）；状态: pibg list")
+        if not ack.get("success"):
+            bg.kill_broker(sid)
+            drop_socket_file(entry["socket"])
+            bg.update_entry(sid, stoppedAt=bg.now_ms(), stoppedReason=f"new failed: prompt rejected: {ack.get('error')}")
+            die(f"首个 prompt 被拒绝: {ack.get('error')}")
+        print(
+            f"已开启后台会话 \"{name}\"（pi 会话 {sid}，嵌套深度 {entry['depth']}）。任务已原样投递（{ack.get('disposition', '?')}）。"
+        )
+    else:
+        try:
+            st = wait_ready(entry, timeout=30.0)
+        except (TimeoutError, ConnectionError) as ex:
+            bg.update_entry(sid, stoppedAt=bg.now_ms(), stoppedReason=f"new failed: {ex}")
+            die(f"broker 已拉起但 pi 未就绪（{ex}）；状态: pibg list")
+        print(f"已开启后台会话 \"{name}\"（pi 会话 {sid}，空闲待命，消息数 {st.get('messageCount', 0)}）。")
+    print(f"socket: {entry['socket']}")
+    if not brief:  # --brief: 机器调用（扩展工具）只要事实，提示行由调用方自己拼
+        print(f"发消息: pibg send {name} \"<消息>\"；停止: pibg stop {name}；唤醒: send 自动。")
+
+
+def parse_opts(rest: list[str], valued: list[str], flags: list[str]) -> tuple[dict[str, str | None], list[str]]:
+    """Tiny --opt value / --flag parser; `--` ends options."""
+    args: dict[str, str | None] = {}
+    words: list[str] = []
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a == "--":
+            words.extend(rest[i + 1 :])
+            break
+        if a in valued:
+            if i + 1 >= len(rest):
+                die(f"{a} 需要一个值")
+            args[a] = rest[i + 1]
+            i += 2
+            continue
+        if a in flags:
+            args[a] = "1"
+            i += 1
+            continue
+        words.append(a)
+        i += 1
+    return args, words
+
+
+def wait_first_ack(session_id: str, timeout: float) -> dict[str, Any]:
+    """Wait for the broker to record the bg-first prompt ack in the registry
+    (the broadcast races ahead of any client connect, so poll instead)."""
+    deadline = time.time() + timeout
+    while True:
+        reg = bg.load_registry()
+        e = next((x for x in reg if x.get("sessionId") == session_id), None)
+        ack = (e or {}).get("firstPromptAck")
+        if isinstance(ack, dict) and ack.get("at"):
+            return ack
+        if time.time() >= deadline:
+            raise TimeoutError(f"no bg-first ack within {timeout:.0f}s")
+        time.sleep(0.2)
+
+
+def wait_ready(entry: dict[str, Any], timeout: float) -> dict[str, Any]:
+    c = connect_wait(entry["socket"], timeout=timeout)
+    try:
+        r = c.request({"type": "get_state"}, timeout)
+        if not r.get("success"):
+            die(f"get_state 失败: {r.get('error')}")
+        return r.get("data") or {}
+    finally:
+        c.close()
+
+
+def find_or_die(reg: list[dict[str, Any]], target: str) -> dict[str, Any]:
+    e = bg.find_entry(reg, target)
+    if e is None:
+        die(f"没有匹配 \"{target}\" 的会话（pibg list 查）")
+    return e
+
+
+def deliver(c: SockClient, message: str) -> str:
+    """状态查询 + 投递：get_state → prompt / steer，返回一句话结果。"""
+    r = c.request({"type": "get_state"}, 10.0)
+    if not r.get("success"):
+        die(f"get_state 失败: {r.get('error')}")
+    streaming = bool((r.get("data") or {}).get("isStreaming"))
+    if not streaming:
+        r = c.request({"type": "prompt", "message": message}, 10.0)
+        if not r.get("success") and "streamingBehavior" in str(r.get("error", "")):
+            streaming = True  # raced into a run; fall through to steer
+        else:
+            if not r.get("success"):
+                die(f"prompt 被拒绝: {r.get('error')}")
+            return f"已送达（prompt {r.get('data', {}).get('disposition', '?')}）"
+    r = c.request({"type": "steer", "message": message}, 10.0)
+    if not r.get("success"):
+        die(f"steer 被拒绝: {r.get('error')}")
+    return "已送达（steering，当前轮结束后生效）"
+
+
+def resolve_parent(reg: list[dict[str, Any]]) -> dict[str, Any]:
+    """target="parent"：按本进程的 XBJ_SESSION_SESSION_ID 找自己的 entry，
+    取其 parentSid（open_session / pibg new 在 spawn 时记录）。CLI 里没有
+    该 env（不是后台会话）或没记 parentSid 时给出相应错误。"""
+    my_sid = os.environ.get("XBJ_SESSION_SESSION_ID") or ""
+    if not my_sid:
+        die('"parent" 只在后台会话内可用（本进程无 XBJ_SESSION_SESSION_ID）；用 target 指定会话名（pibg list 查）。')
+    me = next((x for x in reg if x.get("sessionId") == my_sid), None)
+    parent_sid = (me or {}).get("parentSid") or ""
+    if not parent_sid:
+        die(f"本会话（{my_sid}）没有记录 parentSid——派生它的会话不是 open_session / pibg new 开的。")
+    pe = next((x for x in reg if x.get("sessionId") == parent_sid and not x.get("closedAt")), None)
+    if pe is None:
+        die(f"parent 会话 {parent_sid} 不在登记表（非后台托管或已除名），无法投递。")
+    return pe
+
+
+def wait_for_reply(c: SockClient, timeout: float) -> str | None:
+    """--wait: block until the run our message belongs to finishes, then return
+    the last assistant text. Completion = not streaming and no pending
+    (steering/follow-up) messages per get_state — checked FIRST on entry
+    because on the wake path the bg-first run may finish before we even
+    connect (its agent_settled was broadcast to nobody); afterwards we wait
+    for agent_settled events and re-check. None = timeout (delivery already
+    confirmed; caller reports that)."""
+    deadline = time.time() + timeout
+    while True:
+        try:
+            r = c.request({"type": "get_state"}, 10.0)
+        except (TimeoutError, ConnectionError):
+            if time.time() >= deadline:
+                return None
+            continue
+        st = (r.get("data") or {}) if r.get("success") else {}
+        if not st.get("isStreaming") and not st.get("pendingMessageCount"):
+            try:
+                t = c.request({"type": "get_last_assistant_text"}, 30.0)
+            except (TimeoutError, ConnectionError):
+                return ""
+            return (t.get("data") or {}).get("text") if t.get("success") else ""
+        # still running / queued: wait for the next agent_settled, then re-check
+        while True:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                return None
+            line = c.readline(remaining)
+            if line is None:
+                return None
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if obj.get("type") == "agent_settled":
+                break
+
+
+def cmd_send(rest: list[str]) -> None:
+    if not rest:
+        die("send 需要目标（name、session id 或 parent）和消息")
+    args, words = parse_opts(rest, ["--timeout"], flags=["--wait"])
+    wait = "--wait" in args
+    wait_timeout = float(args.get("--timeout") or 120)
+    if not (1 <= wait_timeout <= 600):
+        die("--timeout 需在 1–600 秒之间")
+    rest = words
+    if not rest:
+        die("send 需要目标（name、session id 或 parent）和消息")
+    target, message = rest[0], " ".join(rest[1:]).strip()
+    if not message:
+        die("send 需要消息内容")
+    reg = bg.load_registry()
+    if target == "parent":
+        e = resolve_parent(reg)
+    else:
+        e = bg.find_entry(reg, target)  # closed 条目不可见（复活语义见下）
+        if e is None:
+            # stop×2 除名后按完整 sid 再 send：复活那一条（不追加重复条），
+            # 由后面的唤醒路径把消息作为首个 prompt 投递
+            closed = next((x for x in reg if x.get("sessionId") == target.strip() and x.get("closedAt")), None)
+            if closed is not None:
+                e = bg.revive_entry(closed["sessionId"])
+        if e is None:
+            die(f"没有匹配 \"{target}\" 的会话（pibg list 查）")
+    sid = e["sessionId"]
+    sock_path = e.get("socket") or bg.socket_path_for(sid)
+
+    state = None if e.get("stoppedAt") else probe(e)
+    if state is not None:
+        c = SockClient(sock_path)
+        try:
+            result = deliver(c, message)
+            bg.update_entry(e["sessionId"], lastActivity=bg.now_ms())
+            if wait:
+                t0 = time.time()
+                reply = wait_for_reply(c, wait_timeout)
+                if reply is None:
+                    print(f"{result} → \"{e['name']}\"（session={e['sessionId']}）。等待 {wait_timeout:.0f}s 超时：会话仍在运行，未等到回复。")
+                else:
+                    print(f"{result} → \"{e['name']}\"（session={e['sessionId']}）。回复（等待 {time.time() - t0:.1f}s）：\n{reply}")
+            else:
+                print(f"{result} → \"{e['name']}\"（session={e['sessionId']}）。")
+        finally:
+            c.close()
+        return
+
+    # stopped (or broker unreachable): wake — same sid reopens the session
+    # file, message rides as the first prompt (zpi wake semantics)
+    if e.get("stoppedAt"):
+        bg.kill_broker(sid)  # a wedged broker holding a dead socket, if any
+        drop_socket_file(sock_path)
+    now = bg.now_ms()
+    bg.update_entry(
+        sid,
+        stoppedAt=None,
+        stoppedReason=None,
+        wakedAt=now,
+        lastActivity=now,
+        socket=sock_path,
+        firstPromptAck=None,
+    )
+    e.update(stoppedAt=None, socket=sock_path)
+    bg.spawn_broker(e, first_prompt=message)
+    try:
+        ack = wait_first_ack(sid, timeout=60.0)
+    except TimeoutError as ex:
+        bg.kill_broker(sid)
+        drop_socket_file(sock_path)
+        bg.update_entry(sid, stoppedAt=bg.now_ms(), stoppedReason=f"wake failed: {ex}")
+        die(f"唤醒已拉起但首个 prompt 未确认（{ex}）；状态: pibg list")
+    if not ack.get("success"):
+        bg.kill_broker(sid)
+        drop_socket_file(sock_path)
+        bg.update_entry(sid, stoppedAt=bg.now_ms(), stoppedReason=f"wake failed: prompt rejected: {ack.get('error')}")
+        die(f"唤醒后的首个 prompt 被拒绝: {ack.get('error')}")
+    if wait:
+        t0 = time.time()
+        reply = None
+        try:
+            c = connect_wait(sock_path, timeout=10.0)
+            try:
+                reply = wait_for_reply(c, wait_timeout)
+            finally:
+                c.close()
+        except (TimeoutError, ConnectionError):
+            pass
+        if reply is None:
+            print(f"\"{e['name']}\" 已唤醒（后台续跑），消息已作为本轮首个 prompt 送达（{ack.get('disposition', '?')}）。等待 {wait_timeout:.0f}s 超时：会话仍在运行，未等到回复。")
+        else:
+            print(f"\"{e['name']}\" 已唤醒（后台续跑），消息已作为本轮首个 prompt 送达（{ack.get('disposition', '?')}）。回复（等待 {time.time() - t0:.1f}s）：\n{reply}")
+    else:
+        print(f"\"{e['name']}\" 已唤醒（后台续跑），消息已作为首个 prompt 送达（{ack.get('disposition', '?')}）。")
+
+
+def cmd_stop(rest: list[str]) -> None:
+    if not rest:
+        die("stop 需要目标（name 或 session id）")
+    reg = bg.load_registry()
+    e = find_or_die(reg, target := rest[0])
+    sid = e["sessionId"]
+    if e.get("stoppedAt"):
+        # closing again retires the entry for good (zpi semantics); kill any
+        # broker that might still be holding this session (wedged states)
+        bg.kill_broker(sid)
+        drop_socket_file(e.get("socket") or bg.socket_path_for(sid))
+        bg.update_entry(
+            sid,
+            closedAt=bg.now_ms(),
+            closedReason="retired via pibg stop (was stopped)",
+            brokerPid=None,
+        )
+        print(f"\"{e['name']}\" 本已停止，已除名（pi 会话文件仍在: pi --session-id {sid}）。")
+        return
+    bg.kill_broker(sid)
+    drop_socket_file(e.get("socket") or bg.socket_path_for(sid))
+    bg.update_entry(
+        sid,
+        stoppedAt=bg.now_ms(),
+        stoppedReason="stopped via pibg stop",
+        brokerPid=None,
+        clients=None,
+    )
+    print(f"已停止 \"{e['name']}\"（进程已结束，会话文件保留；pibg send {e['name']} 唤醒续跑，或 pi --session-id {sid} 手动恢复）。")
+
+def cmd_rename(rest: list[str]) -> None:
+    """重命名登记表里的会话（agents-view 的 Ctrl+R 走这里；对已停会话同样
+    可用）。registry 走 bg.update_entry 的 flock read-merge-write；名字
+    归一化（空白折叠）后非空、≤32 字符。pi 内部显示名：活的会话经 socket
+    发 set_session_name（rpc-commands.md；pi 会往会话文件追加一条
+    session_info，get_state 的 sessionName 随之更新）；已停的不动——唤醒时
+    broker 拿登记表里的新名字作 -n 传给 pi（main.js 的 --name 语义：启动
+    即 appendSessionInfo），自动对齐。"""
+    if len(rest) < 2:
+        die("rename 需要目标（name 或 session id）和新名字")
+    target = rest[0]
+    new_name = " ".join(" ".join(rest[1:]).split())
+    if not new_name:
+        die("新名字不能为空")
+    if len(new_name) > 32:
+        die(f"新名字过长（{len(new_name)} > 32 字符）")
+    reg = bg.load_registry()
+    e = find_or_die(reg, target)
+    sid = e["sessionId"]
+    old_name = str(e.get("name") or sid)
+    if old_name == new_name:
+        print(f"名字未变（\"{new_name}\"）。")
+        return
+    live = (not e.get("stoppedAt")) and probe(e) is not None
+    bg.update_entry(sid, name=new_name)
+    note = ""
+    if live:
+        try:
+            c = SockClient(e.get("socket") or bg.socket_path_for(sid))
+            try:
+                r = c.request({"type": "set_session_name", "name": new_name}, 10.0)
+                note = "，pi 显示名已同步" if r.get("success") else f"，pi 显示名同步失败（{r.get('error')}；唤醒后自动对齐）"
+            finally:
+                c.close()
+        except (OSError, ValueError, TimeoutError, ConnectionError) as ex:
+            note = f"，pi 显示名同步失败（{ex}；唤醒后自动对齐）"
+    else:
+        note = "（非运行中：唤醒时经 -n 自动对齐）"
+    print(f"已重命名 \"{old_name}\" -> \"{new_name}\"（session={sid}）{note}")
+
+
+def cmd_attach(rest: list[str]) -> None:
+    if not rest:
+        die("attach 需要目标（name 或 session id）")
+    reg = bg.load_registry()
+    target = rest[0]
+    e = bg.find_entry(reg, target)
+    if e is None:
+        # 不在册：目标像会话 id 且能找到会话文件 → 收编托管后进（adopt 语义；
+        # 找不到则保持原报错——打错的 name 不该变成一次收编尝试）
+        path = find_session_file_by_sid(target, os.getcwd())
+        if path is None:
+            die(f"没有匹配 \"{target}\" 的会话（pibg list 查）")
+        e = ensure_hosted(target)
+    elif e.get("stoppedAt") or probe(e) is None:
+        # stopped / socket 已死：唤醒后进（原先报错要求先 send；交互进入的
+        # 意图就是进会话，与 pibg send 的唤醒同一条路）
+        e = ensure_hosted(e["sessionId"])
+    messages = rest[1:]  # 依次作为初始 prompt（InteractiveMode 的 initialMessage/initialMessages 语义）
+    sock = e.get("socket") or bg.socket_path_for(e["sessionId"])
+    if not bg.socket_alive(sock):
+        die(f"socket 不可达: {sock}（会话可能已停；pibg list 查状态）")
+    node = _node_bin()
+    client = os.path.join(_here, "attach-client.mjs")  # 与本脚本同目录（realpath 已解软链）
+    if not os.path.exists(client):
+        die(f"找不到 attach 客户端: {client}")
+    cwd = e.get("cwd") or HOME
+    name = str(e.get("name") or e["sessionId"])
+    argv = [node, client, "--socket", sock, "--cwd", cwd, "--name", name]
+    for m in messages:
+        argv += ["--message", m]
+    # 注入会话身份：attach 客户端里跑的 shell（TUI 的 ! 命令）与宿主 pi 会话同源——
+    # `! pi` 走 wrapper 的「已在托管会话内」直通分支，`! pibg send parent …` 能解析
+    env = dict(os.environ)
+    env["XBJ_SESSION_SESSION_ID"] = e["sessionId"]
+    env["XBJ_SESSION_DEPTH"] = str(e.get("depth") or 0)
+    env["XBJ_SESSION_BROKER_DIR"] = bg.broker_dir()
+    # PI_OFFLINE：134 无外网出口，IM 启动时 fire-and-forget 的版本/模型目录/包
+    # 更新检查的 fetch 会挂死（glibc DNS ~20s），且挂起请求让 node 原生退出路径
+    # 同步阻塞 ~20s（← 退出被拖住，实测 2026-12-17）。关掉换即时退出；已设尊重
+    # ——但 SDK 侧判断是 presence（空串 = 未设），空串 export 会绕过 setdefault
+    # （实测 2026-12-17：PI_OFFLINE="" 时退出挂 20.0s），故空串也一并兜成 "1"；
+    # 显式 "0"/"false"（有网机器想要更新检查）仍被尊重。
+    if not env.get("PI_OFFLINE"):
+        env["PI_OFFLINE"] = "1"
+    print(f"attaching {name} …", file=sys.stderr)
+    # exec 接管：InteractiveMode 直接接管本终端；退出即走，会话照跑
+    os.execve(node, argv, env)
+
+
+def cmd_agents(rest: list[str]) -> None:
+    """pi agents：全屏会话选择器（agents-view.mjs）；非 tty 由视图自身退化为文本列表。"""
+    node = _node_bin()
+    view = os.path.join(_here, "agents-view.mjs")
+    if not os.path.exists(view):
+        die(f"找不到 agents-view: {view}")
+    # 同 cmd_attach 的 PI_OFFLINE（agents-view.mjs 里也有同款兜底，双保险；
+    # 空串一并兜成 "1"，原因见 cmd_attach）
+    if not os.environ.get("PI_OFFLINE"):
+        os.environ["PI_OFFLINE"] = "1"
+    os.execv(node, [node, view, *rest])
+
+
+def _node_bin() -> str:
+    """attach-client / agents-view / resume-view 共用的 node 解析。"""
+    node = os.environ.get("XBJ_SESSION_NODE") or os.path.join(HOME, ".local", "pi-node", "bin", "node")
+    if not os.path.exists(node):
+        found = shutil.which("node")
+        if not found:
+            die(f"找不到 node（{node} 不存在且 PATH 无 node）；设 XBJ_SESSION_NODE 指向 node 可执行文件")
+        node = found
+    return node
+
+
+def resume_rows(cwd: str) -> list[dict[str, Any]]:
+    """当前 cwd 桶的会话行（resume 选择器的数据源）：.jsonl 按 mtime 降序 +
+    header 校验（原生 SessionManager.list 的 current-folder 同规则，不过滤
+    header.cwd——桶本身就是这个 cwd 的）。托管状态三态：live（在册且探活
+    应答）/ stopped（在册已停，或 live 标记但 socket 已死——等价已停，
+    ensure_hosted 会唤醒）/ none（不在册：前台会话或从未托管，ensure_hosted
+    会收编）。会话名取 -n/--name 写进文件头的 session_info（无则用 sid）。
+    上限 200 条（选择器一屏用不了更多；防 argv/env 超限）。"""
+    d = bucket_dir_for(cwd)
+    reg = bg.load_registry()
+    by_sid = {e.get("sessionId"): e for e in reg if e.get("sessionId") and not e.get("closedAt")}
+    try:
+        files = [(os.stat(os.path.join(d, fn)).st_mtime, fn) for fn in os.listdir(d) if fn.endswith(".jsonl")]
+    except OSError:
+        return []
+    rows: list[dict[str, Any]] = []
+    for _mtime, fn in sorted(files, reverse=True):
+        p = os.path.join(d, fn)
+        h = read_session_header(p)
+        if h is None:
+            continue  # 无效 header：同原生 discovery，跳过
+        sid = str(h.get("id") or "") or str(sid_of_filename(fn) or "")
+        if not sid:
+            continue
+        e = by_sid.get(sid)
+        if e is None:
+            state = "none"
+        elif e.get("stoppedAt"):
+            state = "stopped"
+        elif probe(e) is not None:
+            state = "live"
+        else:
+            state = "stopped"  # live 标记但 socket 已死：对用户等价已停（Enter 会唤醒）
+        rows.append(
+            {
+                "sid": sid,
+                "name": read_session_name(p) or sid,
+                "mtimeMs": int(_mtime * 1000),
+                "state": state,
+            }
+        )
+        if len(rows) >= 200:
+            break
+    return rows
+
+
+def cmd_resume(rest: list[str]) -> None:
+    """pi -r / --resume 的托管续会话：全屏选择器（resume-view.mjs）列出当前
+    cwd 的会话（含托管状态），选中 → ensure_hosted → attach（pi -c 同款语义；
+    剩余词作初始消息，同原生 pi -r <msgs>）。非 tty 退化为文本列表。桶空 =
+    空列表（原生 -r 不新建会话；开新走裸 pi / pi -c）。选择器退出（q/Esc/
+    Ctrl+C）= 原生的「No session selected」，安静退出 0。"""
+    _args, words = parse_opts(rest, [], flags=[])
+    cwd = os.getcwd()
+    rows = resume_rows(cwd)
+    tag = {"live": "● 运行中", "stopped": "○ 已停", "none": "· 不在册"}
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        if not rows:
+            print(f"当前目录（{cwd}）没有 pi 会话。开新的：裸 pi / pi -c。")
+            return
+        print(f"当前目录（{cwd}）的 pi 会话（选择器需 tty；恢复：pi attach <sid> / pibg continue --sid <sid>）：")
+        for r in rows:
+            print(f"  {tag.get(r['state'], '?')}  {r['name']}  {fmt_idle(r['mtimeMs'])}  {r['sid']}")
+        return
+    node = _node_bin()
+    picker = os.path.join(_here, "resume-view.mjs")
+    if not os.path.exists(picker):
+        die(f"找不到 resume 选择器: {picker}")
+    # 数据进 / 结果出都走临时文件：rows JSON 不进 argv/env（长度与转义），
+    # 选中的 sid 不打到 tty（屏幕上只有人读的内容）
+    fd, rows_path = tempfile.mkstemp(prefix="xbj-resume-rows-", suffix=".json")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(rows, f, ensure_ascii=False)
+    fd, out_path = tempfile.mkstemp(prefix="xbj-resume-out-", suffix=".txt")
+    os.close(fd)
+    env = dict(os.environ)
+    env["XBJ_RESUME_ROWS"] = rows_path
+    env["XBJ_RESUME_OUT"] = out_path
+    env["XBJ_RESUME_CWD"] = cwd
+    # 同 cmd_attach：无网机器上 node 的更新检查 fetch 会挂死（glibc DNS ~20s）
+    if not env.get("PI_OFFLINE"):
+        env["PI_OFFLINE"] = "1"
+    try:
+        p = subprocess.run([node, picker], env=env)
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(rows_path)
+    sid = ""
+    try:
+        with open(out_path, encoding="utf-8") as f:
+            sid = f.read().strip()
+    except OSError:
+        pass
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(out_path)
+    if p.returncode != 0 or not sid:
+        return  # 未选：安静退出（原生同款）
+    e = ensure_hosted(sid, cwd=cwd)
+    # attach 自己会再 ensure 一次（活的会话 = 毫秒级 probe）；words 作初始消息
+    cmd_attach([e["sessionId"], *words])
+
+
+def cmd_continue(rest: list[str]) -> None:
+    """pi -c / --session-id 的托管续会话：解析目标 sid → ensure_hosted →
+    attach（剩余词作为初始消息）。无 --sid 时取当前 cwd 最新会话（原生
+    findMostRecentSession 同规则）；桶里没有会话 = 原生 continueRecent 的
+    空桶新建——新造 sid 后走同一条托管路径（ensure_hosted 的不在册分支）。"""
+    args, words = parse_opts(rest, ["--sid"], flags=[])
+    sid = (args.get("--sid") or "").strip()
+    cwd = os.getcwd()
+    if not sid:
+        latest = find_latest_session_file(cwd)
+        if latest is not None:
+            h = read_session_header(latest) or {}
+            sid = str(h.get("id") or "") or str(sid_of_filename(os.path.basename(latest)) or "")
+        if not sid:
+            # 当前 cwd 没有任何会话：等价裸 pi（新开），sid 形状同 pibg new
+            name = os.path.basename(cwd.rstrip("/")) or "pi"
+            sid = "pibg-" + time.strftime("%m%d%H%M%S") + "-" + slugify(name) + "-" + os.urandom(2).hex()
+    e = ensure_hosted(sid, cwd=cwd)
+    # attach 自己会再 ensure 一次（活的会话 = 一次毫秒级 probe），保证进入前
+    # 一定活着；消息作为初始 prompt（原生 pi -c <msgs> 的 initialMessages 语义）
+    cmd_attach([e["sessionId"], *words])
+
+
+def cmd_adopt(rest: list[str]) -> None:
+    """把一个前台 pi 会话收编进托管登记表（stopped，可唤醒）：
+    pibg adopt [sid] [--name N]；省略 sid = 当前 cwd 最新会话。只登记不动
+    进程——唤醒走 pi agents（Enter）/ pibg send / pi -c。会话文件必须真实
+    存在（新开请用 pibg new / 裸 pi）。同 sid 已除名（stop×2 / reconcile
+    retire）的条目直接复活（清 closedAt/closedReason），不追加重复条。"""
+    args, words = parse_opts(rest, ["--name"], flags=[])
+    sid = words[0] if words else ""
+    cwd = os.getcwd()
+    if not sid:
+        latest = find_latest_session_file(cwd)
+        if latest is None:
+            die("当前目录没有任何 pi 会话文件可收编")
+        h = read_session_header(latest) or {}
+        sid = str(h.get("id") or "") or str(sid_of_filename(os.path.basename(latest)) or "")
+        if not sid:
+            die(f"最新会话文件 {latest} 无有效 session header")
+    reg = bg.load_registry()
+    e = next((x for x in reg if x.get("sessionId") == sid), None)
+    if e is not None:
+        if e.get("closedAt"):
+            # 已除名：复活那一条，不追加（重复条会让唤醒永远命中旧除名条）
+            e = bg.revive_entry(sid) or e
+            print(f"会话 {sid} 已除名，已复活为可唤醒（name={e.get('name')}，stopped）。唤醒：pi agents 里 Enter，或 pibg send {sid} \"消息\"，或 pi -c。")
+            return
+        state = "已停" if e.get("stoppedAt") else ("运行中" if probe(e) is not None else "socket 失联")
+        print(f"会话 {sid} 已在登记表（{state}），无需 adopt。")
+        return
+    path = find_session_file_by_sid(sid, cwd)
+    if path is None:
+        die(f"找不到会话 {sid} 的会话文件（pi 的 sessions 目录里没有；开新会话用 pibg new 或裸 pi）")
+    h = read_session_header(path) or {}
+    e_cwd = h.get("cwd") or cwd
+    name = args.get("--name") or read_session_name(path) or os.path.basename(e_cwd.rstrip("/")) or sid
+    now = bg.now_ms()
+    bg.append_entry(
+        {
+            "sessionId": sid,
+            "name": name,
+            "task": "adopted foreground session",
+            "cwd": e_cwd,
+            "depth": 0,
+            "socket": bg.socket_path_for(sid),
+            "spawnedAt": now,
+            "lastActivity": now,
+            "stoppedAt": now,
+            "stoppedReason": "adopted from foreground",
+        }
+    )
+    print(f"已登记 {sid}（name={name}，cwd={e_cwd}，stopped）。唤醒：pi agents 里 Enter，或 pibg send {sid} \"消息\"，或 pi -c。")
+
+
+def cmd_wake(rest: list[str]) -> None:
+    """唤醒已停会话，无消息：pi 空闲启动（pi agents 进入已停会话时用）。
+    第 5 步起统一走 ensure_hosted：在册活着直接确认，不在册按 sid 收编，
+    前台占用拒绝 + hosting.lock 防双开同样覆盖 agents 的 Enter 路径。"""
+    if not rest:
+        die("wake 需要目标（name 或 session id）")
+    reg = bg.load_registry()
+    e = bg.find_entry(reg, rest[0])
+    if e is None:
+        # 不在册：像会话 id 且能找到会话文件 → 收编后唤醒（与 attach 一致）
+        if find_session_file_by_sid(rest[0], os.getcwd()) is None:
+            die(f"没有匹配 \"{rest[0]}\" 的会话（pibg list 查）")
+        e = ensure_hosted(rest[0])
+        print(f"已收编并唤醒 \"{e['name']}\"（{e['sessionId']}，空闲启动、无消息）。")
+        return
+    sid = e["sessionId"]
+    was_stopped = bool(e.get("stoppedAt")) or probe(e) is None
+    e2 = ensure_hosted(sid)
+    if was_stopped:
+        print(f"已唤醒 \"{e2['name']}\"（{sid}，空闲启动、无消息）。")
+    else:
+        print(f"\"{e2['name']}\" 已在运行（{sid}）。")
+
+
+def main() -> None:
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help", "help"):
+        print(__doc__)
+        return
+    cmd = sys.argv[1]
+    rest = sys.argv[2:]
+    if cmd == "list":
+        cmd_list(rest)
+    elif cmd == "new":
+        cmd_new(rest)
+    elif cmd == "send":
+        cmd_send(rest)
+    elif cmd == "stop":
+        cmd_stop(rest)
+    elif cmd == "rename":
+        cmd_rename(rest)
+    elif cmd == "attach":
+        cmd_attach(rest)
+    elif cmd == "continue":
+        cmd_continue(rest)
+    elif cmd == "resume":
+        cmd_resume(rest)
+    elif cmd == "adopt":
+        cmd_adopt(rest)
+    elif cmd == "agents":
+        cmd_agents(rest)
+    elif cmd == "wake":
+        cmd_wake(rest)
+    else:
+        die(f"未知命令 {cmd}（send / list / stop / rename / new / attach / continue / resume / adopt / agents / wake）")
+
+
+if __name__ == "__main__":
+    main()
