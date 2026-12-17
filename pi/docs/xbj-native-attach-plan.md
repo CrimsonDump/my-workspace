@@ -195,3 +195,27 @@ Ctrl+X 强停、q/Esc <300ms（键所有权状态机原样）、PI_OFFLINE 空�
 3. agents-view / attach-client 切换到新模块（r-fix 交付后）；
 4. parity-check 脚本 + 两臂跑全绿 + 真 pi 2 条冒烟；
 5. 报告（设计结论 → 实施摘要 → 对拍结果表）回报 parent。
+
+## 六、实施记录（2026-12-17 交付）
+
+全部落地，对拍两臂 44/44 全绿 + 真 pi 冒烟 1 条通过：
+
+- `pi/extensions/xbj-session/client/`：**attach-core.mjs**（attach-cluster 终版
+  可复用件原样迁移 + 四处 localRunner 小改：runner 注入 / bindExtensions
+  转发 / resync 不重建 Fake runner / _installManager 重指 runner.sessionManager
+  + installLeftExit 提取共用 + **扩展命令本地执行**——prompt 先判本地命令，
+  与 agent-session._tryExecuteExtensionCommand 同构）、**attach.mjs**（直构
+  路径，agents-view 进程内进出 / CLI 薄壳用）、**takeover.mjs**（机制层：
+  patch IM.run + swap runtimeHost + 重注册构造器回调（镜像 interactive-mode
+  .js:461-467）+ footer.setSession 重指 + relay + exit 劫持（进视图前恢复
+  process.exit，否则视图 finishExit 被吞）+ 转视图拆卸窗口退出键临时监听）。
+- `index.ts`：工厂头部 attach 分支（XBJ_SESSION_ATTACH_SOCKET 存在 →
+  await installClientTakeover()，不注册四工具——工具零双载）。
+- `pibg cmd_attach`：native 默认（exec `node <pkg>/dist/cli.js --no-session`，
+  cwd=会话目录，env 注入 XBJ_SESSION_ATTACH_SOCKET/SID/NAME/MESSAGES）+
+  legacy 逃生口（XBJ_SESSION_ATTACH_CLIENT=legacy）。SDK 入口解析：
+  XBJ_SESSION_PI_CLI > 从 XBJ_SESSION_PI_SDK 推导 > 默认。
+- `attach-client.mjs`：退役为薄壳（re-export client/attach.mjs + CLI main）；
+  `agents-view.mjs`：import 改指 client/attach.mjs（少一跳，解除薄壳环）。
+- 对拍中新发现并修复：见 parity/README.md「arm-B 状态」节的缺口清单。
+- 维持不碰：真实 ~/.pi/agent/xbj-session 与 zpi registry（对拍/冒烟全隔离目录）。

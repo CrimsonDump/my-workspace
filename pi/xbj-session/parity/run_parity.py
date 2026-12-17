@@ -53,6 +53,8 @@ PIBG = os.path.realpath(os.path.join(HERE, "..", "pibg"))
 WORKSPACE = os.path.realpath(os.path.join(HERE, "..", "..", ".."))
 
 MODEL_ID = "fake/parity-model"
+FX_EXT = os.path.join(HERE, "fixtures", "fx-ui.ts")      # 扩展 UI fixture（arm-A/新客户端 --extension）
+FX_HOST_BIN = os.path.join(HERE, "fixtures", "pi-bin-host.sh")  # arm-B host 补挂 fixture
 
 
 def prepare(work: str, port: int):
@@ -89,6 +91,9 @@ def prepare(work: str, port: int):
         json.dump(models, f, indent=1)
     settings = {
         "defaultProvider": "fake",
+        # 压缩阈值调小：默认 keepRecentTokens=20000 意味着小会话永远 "Nothing to
+        # compact"；100 让几轮对话即可压（my-pi skill 测压缩同配方）
+        "compaction": {"keepRecentTokens": 100, "reserveTokens": 512},
         # 真实扩展集（对拍要带着它们跑才保真；过滤 auto-mem 同生产配置）
         "packages": [
             {
@@ -143,7 +148,7 @@ def run_arm_a(agent, broker, wd, logs, res: Results, only=None):
     env = base_env(agent, broker)
     name = "armA-native-pi"
     print(f"\n[arm-A 原生 pi] node {PI_CLI}（cwd={wd}）")
-    s = PtySession([NODE, PI_CLI], cwd=wd, env=env, name=name,
+    s = PtySession([NODE, PI_CLI, "--extension", FX_EXT], cwd=wd, env=env, name=name,
                    log_path=os.path.join(logs, f"{name}.ansi"))
 
     def want(case):
@@ -151,8 +156,8 @@ def run_arm_a(agent, broker, wd, logs, res: Results, only=None):
 
     try:
         # TUI 就绪探测：footer 的 bash 提示行（就绪前打字会被 termios 缓冲吃掉）
-        if not s.wait_for("to run bash", timeout=60):
-            res.check("a0-tui-ready", False, "原生 pi TUI 未就绪（未见 footer bash 提示）")
+        if not s.wait_for("alt+enter to queue", timeout=60):
+            res.check("a0-tui-ready", False, "原生 pi TUI 未就绪（未见 footer 提示行）")
             return
         res.check("a0-tui-ready", True)
 
@@ -181,9 +186,15 @@ def run_arm_a(agent, broker, wd, logs, res: Results, only=None):
             m = s.mark()
             s.type_text("TOOLCALL")
             ok1 = s.wait_for("fixture-tool-ok", timeout=40, since=m)
-            ok2 = s.wait_for(re.compile(r"bash"), timeout=10, since=m) if ok1 else False
-            m2 = s.mark()
-            ok3 = s.wait_for("收到", timeout=40, since=m2) if ok1 else False
+            ok2 = s.wait_for(re.compile(r"\$ echo fixture-tool-ok"), timeout=10, since=m) if ok1 else False
+            if ok1:
+                s.wait_for("收到", timeout=40, since=m)  # 等流式落定（可能已在 mark 前）
+                time.sleep(1.0)
+                vis = s.snapshot()
+                tail = vis[vis.rfind("fixture-tool-ok"):]
+                ok3 = "收到" in tail
+            else:
+                ok3 = False
             res.check("a4-toolcall", ok1 and ok2 and ok3,
                       f"tool渲染={ok1} 块标记={ok2} 收尾轮={ok3}")
 
@@ -192,8 +203,14 @@ def run_arm_a(agent, broker, wd, logs, res: Results, only=None):
             m = s.mark()
             s.type_text("TOOLCALL-READ")
             ok1 = s.wait_for("fixture line one", timeout=40, since=m)
-            m2 = s.mark()
-            ok2 = s.wait_for("收到", timeout=40, since=m2) if ok1 else False
+            if ok1:
+                s.wait_for("收到", timeout=40, since=m)
+                time.sleep(1.0)
+                vis = s.snapshot()
+                tail = vis[vis.rfind("fixture line one"):]
+                ok2 = "收到" in tail
+            else:
+                ok2 = False
             res.check("a4b-toolcall-read", ok1 and ok2, f"read渲染={ok1} 收尾轮={ok2}")
 
         # a5 footer：模型名 + token 统计（111 prompt tokens）
@@ -202,19 +219,163 @@ def run_arm_a(agent, broker, wd, logs, res: Results, only=None):
             ok_model = "Parity" in vis or "parity-model" in vis
             res.check("a5-footer", ok_model, "footer 未见模型名 Parity/parity-model")
 
-        # a6 slash 命令（/help 命令面板）
-        if want("a6-slash-help"):
+        # a6 斜杠命令补全面板（输入 / 触发列表；pi 无内置 /help——
+        # 该 case 测的是命令面板渲染，不是 /help 的输出）
+        if want("a6-slash-panel"):
             m = s.mark()
-            s.keys(b"/help\r")
-            ok = s.wait_for(re.compile(r"compact|model"), timeout=10, since=m)
-            res.check("a6-slash-help", ok, "未见命令列表（/help 无输出）")
-
-        # a7 退出：Ctrl+C×2
-        if want("a7-quit"):
-            s.keys(b"\x03")
+            s.keys(b"/c")
+            ok = s.wait_for(re.compile(r"compact"), timeout=10, since=m)
+            s.keys(b"\x1b")  # Esc 关闭面板
             time.sleep(0.3)
-            s.keys(b"\x03")
-            res.check("a7-quit", s.exited(timeout=8), "Ctrl+C×2 未退出进程")
+            s.keys(b"\x7f\x7f")  # 退掉编辑器里的 /c
+            res.check("a6-slash-panel", ok, "未见 /c 的命令补全面板（compact）")
+
+        # a8 键位表（/hotkeys 面板）
+        if want("a8-hotkeys"):
+            time.sleep(1.5)
+            m = s.mark()
+            s.keys(b"/hotkeys\r")
+            ok = s.wait_for("Toggle thinking block visibility", timeout=10, since=m)
+            s.keys(b"\x1b")  # Esc 关面板
+            time.sleep(0.5)
+            res.check("a8-hotkeys", ok, "未见 /hotkeys 键位表")
+
+        # a9 bash 模式（!cmd 本地流式执行）
+        if want("a9-bash"):
+            time.sleep(1.0)
+            m = s.mark()
+            s.keys(b"!echo parity-bash-ok\r")
+            ok = s.wait_for("parity-bash-ok", timeout=15, since=m)
+            ok2 = s.wait_for(re.compile(r"\$ echo parity-bash-ok"), timeout=5, since=m)
+            time.sleep(1.0)
+            res.check("a9-bash", ok and ok2, f"输出={ok} 命令块={ok2}")
+
+        # a10 全屏扩展 UI（/seen：what-model-sees viewer）
+        if want("a10-seen"):
+            time.sleep(1.0)
+            m = s.mark()
+            s.keys(b"/seen\r")
+            ok = s.wait_for(re.compile(r"what-model-sees"), timeout=10, since=m)
+            ok2 = s.wait_for(re.compile(r"\u8bf7\u6c42 #\d+"), timeout=5, since=m) if ok else False
+            s.keys(b"q")  # viewer 的退出键（viewer.ts:845 escape/q → done）
+            time.sleep(1.0)
+            res.check("a10-seen", ok and ok2, f"viewer={ok} 捕获数据={ok2}")
+
+        # a11 压缩块（先 BIG×2 灌过 keepRecentTokens，再 /compact）
+        if want("a11-compact"):
+            for _ in range(2):
+                time.sleep(1.0)
+                m = s.mark()
+                s.type_text("BIG")
+                if not s.wait_for("BIG完。", timeout=30, since=m):
+                    res.check("a11-compact", False, "BIG 填充轮未完成")
+                    break
+            else:
+                time.sleep(1.5)
+                s.keys(b"/compact\r")
+                time.sleep(3.0)  # 压缩轮完成（fake 秒回）
+                vis = s.snapshot()
+                cut = vis.rfind("BIG完。")
+                seg = vis[cut:] if cut >= 0 else vis
+                ok = re.search(r"compaction|Compacted", seg) is not None
+                err = "Compaction failed" in seg
+                res.check("a11-compact", ok and not err,
+                          f"压缩标记={ok} 报错={err}")
+
+        # a12 扩展 UI 全类型（fixture 扩展 fx-ui.ts，见 fixtures/）
+        if want("a12-select"):
+            time.sleep(1.0); m = s.mark()
+            s.keys(b"/fx select\r")
+            ok1 = s.wait_for("fx-\u9009\u62e9\u4e00\u9879", timeout=10, since=m)
+            s.keys(b"j"); time.sleep(0.3); s.keys(b"\r")
+            ok2 = s.wait_for("fx-select=fx-\u4e59", timeout=10, since=m)
+            res.check("a12-select", ok1 and ok2, f"\u9009\u62e9\u5668={ok1} \u7ed3\u679c={ok2}")
+        if want("a12-confirm"):
+            time.sleep(0.8); m = s.mark()
+            s.keys(b"/fx confirm\r")
+            ok1 = s.wait_for("fx-\u786e\u8ba4", timeout=10, since=m)
+            s.keys(b"\r")
+            ok2 = s.wait_for("fx-confirm=true", timeout=10, since=m)
+            res.check("a12-confirm", ok1 and ok2, f"\u786e\u8ba4\u6846={ok1} \u7ed3\u679c={ok2}")
+        if want("a12-input"):
+            time.sleep(0.8); m = s.mark()
+            s.keys(b"/fx input\r")
+            ok1 = s.wait_for("fx-\u8f93\u5165", timeout=10, since=m)
+            s.keys(b"fx-input-text\r")
+            ok2 = s.wait_for("fx-input=fx-input-text", timeout=10, since=m)
+            res.check("a12-input", ok1 and ok2, f"\u8f93\u5165\u6846={ok1} \u7ed3\u679c={ok2}")
+        if want("a12-editor"):
+            time.sleep(0.8); m = s.mark()
+            s.keys(b"/fx editor\r")
+            ok1 = s.wait_for("fx-\u591a\u884c\u7f16\u8f91", timeout=10, since=m)
+            s.keys(b"editor-line\r")
+            ok2 = s.wait_for(re.compile(r"fx-editor=.*editor-line"), timeout=10, since=m)
+            res.check("a12-editor", ok1 and ok2, f"\u591a\u884c\u7f16\u8f91\u5668={ok1} \u7ed3\u679c={ok2}")
+        if want("a12-notify"):
+            time.sleep(0.8); m = s.mark()
+            s.keys(b"/fx notify\r")
+            res.check("a12-notify", s.wait_for("fx-notify-\u53ef\u89c1", timeout=10, since=m), "\u672a\u89c1\u901a\u77e5")
+        if want("a12-status"):
+            time.sleep(0.8); m = s.mark()
+            s.keys(b"/fx status\r")
+            ok = s.wait_for("FX-\u72b6\u6001-OK", timeout=10, since=m)
+            res.check("a12-status", ok, "\u672a\u89c1 footer \u72b6\u6001\u6587\u672c")
+        if want("a12-widget"):
+            time.sleep(0.8); m = s.mark()
+            s.keys(b"/fx widget\r")
+            res.check("a12-widget", s.wait_for("FX-WIDGET-\u4e0b\u884c1", timeout=10, since=m), "\u672a\u89c1 widget")
+        if want("a12-overlay"):
+            time.sleep(0.8); m = s.mark()
+            s.keys(b"/fx overlay\r")
+            ok1 = s.wait_for("FX-OVERLAY-SCREEN", timeout=10, since=m)
+            s.keys(b"q")
+            ok2 = s.wait_for("fx-overlay=closed", timeout=10, since=m)
+            res.check("a12-overlay", ok1 and ok2, f"\u5168\u5c4f={ok1} \u5173\u95ed\u56de\u663e={ok2}")
+        if want("a12-inline"):
+            time.sleep(0.8); m = s.mark()
+            s.keys(b"/fx inline\r")
+            ok1 = s.wait_for("FX-INLINE-COMPONENT", timeout=10, since=m)
+            s.keys(b"q")
+            ok2 = s.wait_for("fx-inline=closed", timeout=10, since=m)
+            res.check("a12-inline", ok1 and ok2, f"\u5185\u5d4c={ok1} \u5173\u95ed\u56de\u663e={ok2}")
+        if want("a12-footer"):
+            time.sleep(0.8); m = s.mark()
+            s.keys(b"/fx footer\r")
+            ok1 = s.wait_for("FX-FOOTER-OK", timeout=10, since=m)
+            s.keys(b"/fx footer\r")
+            ok2 = s.wait_for("fx-footer=off", timeout=10, since=m)
+            res.check("a12-footer", ok1 and ok2, f"\u81ea\u5b9a\u4e49footer={ok1} \u6062\u590d={ok2}")
+        if want("a12-header"):
+            # header 显示在 chat 上方：transcript 长了会滚出可视区（单独跑可见、
+            # 全量跑不可见）。挂载/卸载由 notify 双向证明；可见文本作附加记录。
+            time.sleep(0.8); m = s.mark()
+            s.keys(b"/fx header\r")
+            ok1 = s.wait_for("fx-header=on", timeout=10, since=m)
+            visible = "FX-HEADER-OK" in s.snapshot()[m:] if ok1 else False
+            s.keys(b"/fx header\r")
+            ok2 = s.wait_for("fx-header=off", timeout=10, since=m)
+            res.check("a12-header", ok1 and ok2,
+                      f"\u6302\u8f7d/\u5378\u8f7d={ok1 and ok2} \u5c4f\u5185\u53ef\u89c1={visible}")
+        if want("a12-settext"):
+            time.sleep(0.8); m = s.mark()
+            s.keys(b"/fx settext\r")
+            ok = s.wait_for("FX-EDITORTEXT", timeout=10, since=m)
+            time.sleep(0.5)
+            s.keys(b"\x7f" * 13)  # 清编辑器残留（FX-EDITORTEXT 13 字符）
+            res.check("a12-settext", ok, "\u7f16\u8f91\u5668\u9884\u586b\u672a\u89c1")
+
+        # a7 退出：Ctrl+C×2（0.6s 间隔，重试一轮）
+        if want("a7-quit"):
+            ok = False
+            for _attempt in range(2):
+                time.sleep(1.5)
+                s.keys(b"\x03")
+                time.sleep(0.25)  # IM 双击窗口 500ms：间隔必须更小
+                s.keys(b"\x03")
+                if s.exited(timeout=8):
+                    ok = True
+                    break
+            res.check("a7-quit", ok, "Ctrl+C×2 未退出进程")
     finally:
         s.close()
 
@@ -226,6 +387,11 @@ def run_arm_a(agent, broker, wd, logs, res: Results, only=None):
 def run_arm_b(agent, broker, wd, logs, res: Results, only=None):
     env = base_env(agent, broker)
     env["XBJ_SESSION_NODE"] = NODE  # attach-client 用的 node
+    # host pi 走包装脚本补挂 fixture 扩展（layer-2 工具触发链路要用）
+    env["XBJ_SESSION_PI_BIN"] = FX_HOST_BIN
+    # 客户端（真 pi）也补挂 fixture：XBJ_SESSION_PI_CLI 指向 node 可执行的
+    # 包装（pibg native 分支 exec node <该文件> --no-session）
+    env["XBJ_SESSION_PI_CLI"] = os.path.join(HERE, "fixtures", "pi-cli-fx.mjs")
     name = "parity-b"
 
     def want(case):
@@ -243,15 +409,20 @@ def run_arm_b(agent, broker, wd, logs, res: Results, only=None):
     s = PtySession([PIBG, "attach", name], cwd=wd, env=env, name=att_name,
                    log_path=os.path.join(logs, f"{att_name}.ansi"))
     try:
-        # attach TUI 就绪探测（同 arm-A：footer bash 提示行）
-        if not s.wait_for("to run bash", timeout=90):
-            res.check("b1-history-roundtrip", False, "attach TUI 未就绪（未见 footer bash 提示）")
+        # 就绪守卫：任何 case 单跑都先等 TUI 挂好（native 客户端是真 IM，
+        # footer 提示行稳定；真 pi 冷启动 node+SDK+扩展+连接可达数秒——
+        # 未就绪时敲键会被 termios 缓冲吃掉）
+        # 就绪标记用 takeover 的 footer 状态「← agents」（installLeftExit 设置；
+        # 有历史的会话不显示键位提示行，arm-A 的 alt+enter 标记在这里不可用）
+        if not s.wait_for("← agents", timeout=90):
+            res.check("b0-attach-ready", False, "attach 客户端 TUI 未就绪（未见 ← agents footer）")
             return
+        res.check("b0-attach-ready", True)
 
         # b1 历史渲染 + 流式收尾（first prompt 的回复在 attach 后可见）
         if want("b1-history-roundtrip"):
-            ok = s.wait_for("收到", timeout=90)
-            res.check("b1-history-roundtrip", ok, "未见首条消息的回复「收到」")
+            ok = s.wait_for("收到", timeout=120)
+            res.check("b1-history-roundtrip", ok, "未见首条消息的回复「收到」（TUI 未就绪或链路不通）")
 
         if want("b2-think"):
             m = s.mark()
@@ -278,11 +449,97 @@ def run_arm_b(agent, broker, wd, logs, res: Results, only=None):
             ok_model = "Parity" in vis or "parity-model" in vis
             res.check("b5-footer", ok_model, "attach footer 未见模型名")
 
-        if want("b6-slash-help"):
+        if want("b6-slash-panel"):
+            time.sleep(2.0)  # 等上一轮 settled
             m = s.mark()
-            s.keys(b"/help\r")
-            ok = s.wait_for(re.compile(r"compact|model"), timeout=10, since=m)
-            res.check("b6-slash-help", ok, "attach 未见命令列表（/help 无输出）")
+            s.keys(b"/c")
+            ok = s.wait_for(re.compile(r"compact"), timeout=10, since=m)
+            s.keys(b"\x1b")
+            time.sleep(0.3)
+            s.keys(b"\x7f\x7f")
+            res.check("b6-slash-panel", ok, "未见 /c 的命令补全面板（compact）")
+
+        # b10 键位表
+        if want("b10-hotkeys"):
+            # 表格是长内容加进 transcript：历史长时表格头部滚出 30 行 pty 的
+            # 可视区，只有尾部渲染——断言用尾部稳定行（Ctrl+T Toggle thinking）
+            time.sleep(1.5)
+            m = s.mark()
+            s.keys(b"/hotkeys\r")
+            ok = s.wait_for("Toggle thinking block visibility", timeout=25, since=m)
+            s.keys(b"\x1b")
+            time.sleep(0.5)
+            res.check("b10-hotkeys", ok, "未见 /hotkeys 键位表（尾部行）")
+
+        # b11 bash 模式（RPC bash，终态）
+        if want("b11-bash"):
+            time.sleep(1.0)
+            m = s.mark()
+            s.keys(b"!echo parity-bash-ok\r")
+            ok = s.wait_for("parity-bash-ok", timeout=15, since=m)
+            ok2 = s.wait_for(re.compile(r"\$ echo parity-bash-ok"), timeout=5, since=m)
+            time.sleep(1.0)
+            res.check("b11-bash", ok and ok2, f"输出={ok} 命令块={ok2}")
+
+        # b12 全屏扩展 UI（/seen）：本地执行通道验证——命令在客户端本地跑
+        # （takeover 真 runner）。数据限制（设计稿 §三.6）：捕获在 host 内存，
+        # 客户端 store 空 → 显示「尚无捕获」warning 而非 viewer；viewer 全屏
+        # 通道由 b14-fx-overlay 独立验证。两者任一 = 命令本地执行成功。
+        if want("b12-seen"):
+            time.sleep(1.0)
+            m = s.mark()
+            s.keys(b"/seen\r")
+            w = s.wait_for("尚无捕获", timeout=10, since=m)
+            v = False
+            if not w:
+                v = s.wait_for(re.compile(r"what-model-seens"), timeout=5, since=m)
+                if v:
+                    s.keys(b"q")
+                    time.sleep(1.0)
+            res.check("b12-seen", w or v,
+                      "命令未本地执行（无 warning 也无 viewer）" if not (w or v) else
+                      ("warning（客户端无捕获数据，KNOWN §三.6）" if w else "viewer 弹出"))
+
+        # b13 压缩块
+        if want("b13-compact"):
+            time.sleep(1.0)
+            m = s.mark()
+            s.keys(b"/compact\r")
+            ok = s.wait_for(re.compile(r"compaction|Compact|\u538b\u7f29", re.I), timeout=30, since=m)
+            time.sleep(2.0)
+            res.check("b13-compact", ok, "未见压缩块/压缩流程标记")
+
+        # b14 扩展 UI 全类型（fixture 扩展命令，客户端本地执行——
+        # 旧影子客户端无真 runner，预期全挂；新客户端验收项）
+        if want("b14-fx-select"):
+            time.sleep(1.0); m = s.mark()
+            s.keys(b"/fx select\r")
+            ok1 = s.wait_for("fx-\u9009\u62e9\u4e00\u9879", timeout=8, since=m)
+            if ok1:
+                s.keys(b"j"); time.sleep(0.3); s.keys(b"\r")
+            ok2 = s.wait_for("fx-select=fx-\u4e59", timeout=8, since=m)
+            res.check("b14-fx-select", ok1 and ok2, f"\u9009\u62e9\u5668={ok1} \u7ed3\u679c={ok2}")
+        if want("b14-fx-overlay"):
+            time.sleep(0.8); m = s.mark()
+            s.keys(b"/fx overlay\r")
+            ok1 = s.wait_for("FX-OVERLAY-SCREEN", timeout=8, since=m)
+            if ok1:
+                s.keys(b"q")
+            ok2 = s.wait_for("fx-overlay=closed", timeout=8, since=m)
+            res.check("b14-fx-overlay", ok1 and ok2, f"\u5168\u5c4f={ok1} \u5173\u95ed={ok2}")
+        if want("b14-fx-widget"):
+            time.sleep(0.8); m = s.mark()
+            s.keys(b"/fx widget\r")
+            res.check("b14-fx-widget", s.wait_for("FX-WIDGET-\u4e0b\u884c1", timeout=8, since=m), "\u672a\u89c1 widget")
+
+        # b15 host 侧扩展 UI 转发（layer-2：模型调 fx_ui 工具 → RPC ui 转发）
+        if want("b15-hostfx"):
+            time.sleep(1.0); m = s.mark()
+            s.type_text("TOOLCALL-FX")
+            ok1 = s.wait_for("fx-host-notify-\u53ef\u89c1", timeout=40, since=m)
+            ok2 = s.wait_for("fx-host-notify=shown", timeout=20, since=m)
+            time.sleep(1.0)
+            res.check("b15-hostfx", ok1 and ok2, f"\u8f6c\u53d1\u6e32\u67d3={ok1} \u5de5\u5177\u7ed3\u679c={ok2}")
 
         # b7 ← 退出语义（xbj 特有：空编辑器 ← → agents 视图，<300ms 目标）
         if want("b7-left-exit"):

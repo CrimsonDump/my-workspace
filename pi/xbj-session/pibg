@@ -942,21 +942,50 @@ def cmd_attach(rest: list[str]) -> None:
     sock = e.get("socket") or bg.socket_path_for(e["sessionId"])
     if not bg.socket_alive(sock):
         die(f"socket 不可达: {sock}（会话可能已停；pibg list 查状态）")
-    node = _node_bin()
-    client = os.path.join(_here, "attach-client.mjs")  # 与本脚本同目录（realpath 已解软链）
-    if not os.path.exists(client):
-        die(f"找不到 attach 客户端: {client}")
     cwd = e.get("cwd") or HOME
     name = str(e.get("name") or e["sessionId"])
-    argv = [node, client, "--socket", sock, "--cwd", cwd, "--name", name]
-    for m in messages:
-        argv += ["--message", m]
-    # 注入会话身份：attach 客户端里跑的 shell（TUI 的 ! 命令）与宿主 pi 会话同源——
+    # 注入会话身份：客户端里跑的 shell（TUI 的 ! 命令）与宿主 pi 会话同源——
     # `! pi` 走 wrapper 的「已在托管会话内」直通分支，`! pibg send parent …` 能解析
     env = dict(os.environ)
     env["XBJ_SESSION_SESSION_ID"] = e["sessionId"]
     env["XBJ_SESSION_DEPTH"] = str(e.get("depth") or 0)
     env["XBJ_SESSION_BROKER_DIR"] = bg.broker_dir()
+
+    # 客户端实现二选一（native-attach，2026-12-17 起）：
+    #   native（默认）：exec 真 pi（dist/cli.js --no-session）+ XBJ_SESSION_ATTACH_*
+    #     注入——xbj-session 扩展在进程内接管（连 socket、换 RemoteRuntime、
+    #     本地扩展原生加载渲染）。注意必须是 dist/cli.js 而非 bundle 入口
+    #     （bundle 内的 InteractiveMode 与扩展 import 的不是同一个类，patch
+    #     打不中，阶段 1 实测）。
+    #   legacy（XBJ_SESSION_ATTACH_CLIENT=legacy 逃生口）：旧影子客户端
+    #     attach-client.mjs（薄壳，行为同 attach-cluster 终版）。
+    node = _node_bin()
+    if os.environ.get("XBJ_SESSION_ATTACH_CLIENT") == "legacy":
+        client = os.path.join(_here, "attach-client.mjs")
+        if not os.path.exists(client):
+            die(f"找不到 attach 客户端: {client}")
+        argv = [node, client, "--socket", sock, "--cwd", cwd, "--name", name]
+        for m in messages:
+            argv += ["--message", m]
+    else:
+        sdk_cli = os.environ.get("XBJ_SESSION_PI_CLI")
+        if not sdk_cli:
+            sdk_idx = os.environ.get(
+                "XBJ_SESSION_PI_SDK",
+                os.path.join(HOME, ".local/lib/node_modules/@earendil-works/pi-coding-agent/dist/index.js"),
+            )
+            sdk_cli = os.path.join(os.path.dirname(os.path.dirname(sdk_idx)), "dist", "cli.js")
+        if not os.path.exists(sdk_cli):
+            die(f"找不到真 pi 入口: {sdk_cli}（XBJ_SESSION_PI_CLI 可覆盖）")
+        argv = [node, sdk_cli, "--no-session"]
+        env["XBJ_SESSION_ATTACH_SOCKET"] = sock
+        env["XBJ_SESSION_ATTACH_SID"] = e["sessionId"]
+        env["XBJ_SESSION_ATTACH_NAME"] = name
+        if messages:
+            env["XBJ_SESSION_ATTACH_MESSAGES"] = json.dumps(messages, ensure_ascii=False)
+        # 客户端进程 cwd = 会话目录（AGENTS.md 收集 / skills / inMemory 管理器
+        # 全按 cwd；execve 无 cwd 参数，先 chdir）
+        os.chdir(cwd)
     # PI_OFFLINE：134 无外网出口，IM 启动时 fire-and-forget 的版本/模型目录/包
     # 更新检查的 fetch 会挂死（glibc DNS ~20s），且挂起请求让 node 原生退出路径
     # 同步阻塞 ~20s（← 退出被拖住，实测 2026-12-17）。关掉换即时退出；已设尊重

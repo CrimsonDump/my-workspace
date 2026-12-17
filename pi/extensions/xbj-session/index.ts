@@ -84,7 +84,21 @@ function defaultName(task: string): string {
 
 // ---------------------------------------------------------------------------
 
-export default function (pi: ExtensionAPI) {
+export default async function (pi: ExtensionAPI) {
+	// 客户端接管模式（native-attach，2026-12-17）：XBJ_SESSION_ATTACH_SOCKET
+	// 存在 = 本进程是 pibg attach 起的真 pi 客户端（dist/cli.js --no-session）。
+	// 一次性 patch InteractiveMode.prototype.run，把 runtimeHost 换成 RPC 背书
+	// 的 RemoteRuntime——本地扩展原生加载与渲染（/seen 全屏、自定义 footer/
+	// 编辑器、键位全部走 pi 自己的代码路径）。不注册四工具（无本地模型，
+	// 避免双载）。工厂是 await 的（loader.js:561），patch 在 IM 构造前落地。
+	if (process.env.XBJ_SESSION_ATTACH_SOCKET) {
+		const mod = (await import("./client/takeover.mjs")) as {
+			installClientTakeover: () => Promise<void>;
+		};
+		await mod.installClientTakeover();
+		return;
+	}
+
 	// 触发规则写进 description（自定义开头启用后 pi 不再生成 <tools>/<rules> 段，
 	// promptSnippet/promptGuidelines 模型看不到——2026-12-16 用户定）；会话名 /
 	// 深度上限 / 唤醒语义在结果与拒绝错误里按次交付

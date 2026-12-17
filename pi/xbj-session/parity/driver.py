@@ -102,6 +102,11 @@ class PtySession:
     def visible(self) -> str:
         return strip_ansi(bytes(self.buf))
 
+    def snapshot(self) -> str:
+        """drain + visible：读最新的全部可见文本（断言前先收数据）。"""
+        self._drain()
+        return strip_ansi(bytes(self.buf))
+
     def keys(self, data: bytes):
         self._drain()
         os.write(self.fd, data)

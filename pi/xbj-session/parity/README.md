@@ -1,0 +1,143 @@
+# parity：xbj-session attach 保真度对拍（可重跑脚本）
+
+`pi attach` 与原生 pi 跑同一组操作，逐项对拍 TUI 能力面。设计稿
+`pi/docs/xbj-native-attach-plan.md` §四；**对拍全绿 = 新客户端交付的硬验收**，
+对拍不过的项要么修到绿、要么列入设计稿 §三限制清单并说服用户。
+
+## 跑法
+
+```bash
+cd pi/xbj-session/parity
+python3 run_parity.py                # 全量：arm-A（原生）+ arm-B（托管+attach）
+python3 run_parity.py --arms A       # 只跑原生臂
+python3 run_parity.py --cases a10-seen,b12-seen
+python3 run_parity.py --work /tmp/x  # 换隔离目录（默认 /tmp/xbjs-parity）
+python3 run_parity.py --keep         # 保留上次目录（调试用）
+```
+
+- 退出码：0 = 无 FAIL；1 = 有 FAIL。逐项表落 `<work>/logs/parity-report.md`，
+  每个被测进程的原始输出落 `<work>/logs/<臂名>.ansi`。
+- **零 模型服务 额度**：模型后端是 `fake_provider.py`（本地 SSE 假
+  openai-completions，127.0.0.1 随机端口），models.json 指向它。真 pi 只在
+  最终验收时跑 ≤2 条「只回复两个字」冒烟（用户预算）。
+- 隔离：`PI_CODING_AGENT_DIR` + `XBJ_SESSION_BROKER_DIR` 全在 `<work>` 下，
+  不碰真实 `~/.pi/agent` 与 zpi/xbj registry。settings.json 装真实扩展集
+  （my-workspace 包，过滤 auto-mem）——对拍必须带着真实扩展跑才保真。
+
+## 两臂
+
+| 臂 | 进程 | 说明 |
+|---|---|---|
+| A | `node <sdk>/dist/cli.js --extension fixtures/fx-ui.ts`（cwd=wd） | 原生基准：不经 wrapper、不经托管 |
+| B | `pibg new`（broker+RPC host，`XBJ_SESSION_PI_BIN=fixtures/pi-bin-host.sh` 补挂 fixture）+ `pibg attach` | 被测臂：attach 客户端当前实现 |
+
+两臂同 fake provider、同键序列、同断言集（可见文本 = 剥 ANSI 后子串/正则）。
+xbj 特有语义（← 退 agents 视图等）按各自预期分别断言。
+
+## fixture 扩展（fixtures/fx-ui.ts）
+
+扩展 UI 全类型的对拍用例，两臂都挂（arm-A 经 `--extension`；arm-B 的 host
+经 pi-bin-host.sh 包装，客户端侧等新客户端接线后同样 `--extension`）。
+`/fx <kind>` 命令客户端本地执行（layer-1，新客户端核心验收）；`fx_ui`
+工具（layer-2）模型触发，验证 host 侧扩展 UI 的 RPC 转发链路
+（fake 的 TOOLCALL-FX 路由词）。结果统一回显 `fx-<type>=<value>` 供断言。
+
+## 基线 case（2026-12-17，arm-A 25/25 绿）
+
+| case | 能力点 | 断言要点 |
+|---|---|---|
+| a0/b1 | TUI 就绪 + 往返 | footer bash 提示 / 「收到」 |
+| a1/b1 | 消息往返 | user 回显 + 「收到」 |
+| a2/b2 | 思考块 | reasoning_content + 正文 |
+| a3/b3 | 长流式 | 8 chunk 全部渲染（流式重建） |
+| a4/b4 | bash 工具链 | `$ echo` 块 + 结果 + 收尾轮 |
+| a4b | read 工具链 | read 块 + 内容 + 收尾轮 |
+| a5/b5 | footer | 模型名可见 |
+| a6/b6 | 斜杠命令面板 | `/c` 触发补全列表（compact） |
+| a8/b10 | /hotkeys 键位表 | `Open model selector` |
+| a9/b11 | !cmd bash 模式 | `$ echo` + 输出 |
+| a10/b12 | **/seen 全屏扩展 UI** | viewer 弹出 + `请求 #N`（新客户端核心验收项） |
+| a11/b13 | 压缩块 | `[compaction] Compacted from …` |
+| a7/b9 | 进程退出 | Ctrl+C×2（**间隔须 <500ms**，interactive-mode.js:3671） |
+| b7 | ← 退 agents 视图 | `pi agents` 出现（<3s） |
+| b8 | 重进历史重放 | 既有消息重新渲染 |
+| a12-select/b14 | 扩展 select 选择器 | 选择器弹出 + `fx-select=fx-乙`（j+Enter） |
+| a12-confirm | 扩展 confirm 确认框 | Yes/No 框 + `fx-confirm=true` |
+| a12-input | 扩展 input 输入框 | 输入框 + `fx-input=<文本>` |
+| a12-editor | 扩展 editor 多行编辑器 | 编辑器 + `fx-editor=<文本>`（Enter 提交） |
+| a12-notify | 扩展 notify 通知 | `fx-notify-可见` |
+| a12-status | 扩展 setStatus（footer 状态） | `FX-状态-OK` |
+| a12-widget | 扩展 setWidget（编辑器下方） | `FX-WIDGET-下行1` |
+| a12-overlay/b14 | **扩展 custom 全屏 overlay** | `FX-OVERLAY-SCREEN` + q 关闭回显（新客户端核心验收） |
+| a12-inline | 扩展 custom 内嵌组件（编辑器槽） | `FX-INLINE-COMPONENT` + q 关闭回显 |
+| a12-footer | 扩展 setFooter（自定义 footer） | `FX-FOOTER-OK` + 恢复 |
+| a12-header | 扩展 setHeader（自定义 header） | 挂载/卸载 notify 双向（可见性受 transcript 滚动影响，附加记录） |
+| a12-settext | 扩展 setEditorText | `FX-EDITORTEXT` 预填 |
+| b15-hostfx | host 侧 UI 转发（layer-2） | 模型调 fx_ui → `fx-host-notify-可见`（relay 渲染）+ `fx-host-notify=shown`（工具结果） |
+
+### 诚实记录的坑（写 case 时踩过，防重蹈）
+
+- **fixture usage 纪律**（parent 2026-12-17）：assistant 条目必须带完整
+  usage——`usage-totals.js:11/15` 裸读 `usage.input`/`usage.cost.total`，
+  缺了直接 TypeError 炸 footer（/tmp/xbjs-t6 实炸三次，crashes.json 有档）。
+  本脚本历史全部由真 pi 交互产生（fake 每 chunk 带 usage）；手工 fixture
+  生成器必须同样遵守。
+- fake provider 的 **tool-result 轮必须回收尾文本**：route 只看最后 user
+  消息会死循环工具调用（tool 消息永远不是 user）。见 fake_provider.route
+  的 tail-role==tool 分支。
+- **压缩要过阈值**：`keepRecentTokens` 默认 20000，切点从后往前累积
+  ≥keepRecent 才落中段——小会话永远 "Nothing to compact"。隔离 settings
+  设 100 + BIG 路由词灌两轮 ~600 token 文本即可压。
+- **Ctrl+C 双击窗口 500ms**：驱动间隔 0.25s；0.6s 会永远打不中双击。
+- **/help 不是内置命令**（onSubmit 的 if 链没有它）：命令面板 case 用
+  `/c` 前缀触发 autocomplete，别用 /help。
+- **打字必须等 TUI 就绪**：raw mode 建立前的字符会被 termios 缓冲吃掉
+  （表现为 ECHO 回显但 pi 收不到，sessions 目录无文件）。arm-A 等 footer
+  的 `to run bash`；arm-B 直接等首条「收到」（attach footer 无该提示行）。
+- `PtySession.snapshot()`（drain+visible）才是断言前该调的；`visible()`
+  不 drain 会读到旧缓冲（a11 踩过：压缩明明成功断言 False）。
+- wait_for 的 since=mark 模式有天然抖动（收尾可能在 mark 前渲染）：跨轮
+  断言用「工具结果定位之后的全文检查」而非 since 窗口。
+- **custom 组件的关闭通道是 factory 第四参 `done(result)`**
+  （`ctx.ui.custom((tui, theme, kb, done) => …)`）：handleInput 返回值只是
+  consume 语义，返回 true 不会关闭组件（fx-ui.ts 踩过：overlay 关不掉，
+  后续 case 的键全被组件吃掉连坐全挂）。
+- **footer 的 `!! to run bash` 提示行有条件**（状态相关，不一定渲染）：
+  a0 就绪断言用 `alt+enter to queue`（两轮实测都在）。
+- **setHeader 的可见性受 transcript 滚动影响**（header 在 chat 上方，历史
+  长了滚出可视区）：断言用 notify 双向证明挂载/卸载，可见文本只作附加
+  记录。
+
+## 待补 case（新客户端迁移阶段）
+
+- /tree 视图（需要分支会话：/fork 后才有树形；导航是 KNOWN-UNSUPPORTED）
+- /settings 面板（探索时未弹出来，形态待查）
+- /switch /resume 会话操作（RPC switch_session）
+- 扩展 UI 其余类型：select/confirm/input/notify/setStatus/setWidget（需
+  一个测试扩展把这些全调一遍——新客户端阶段加 fixture 扩展）
+- 编辑器键位表逐键（含 keybindings.json 自定义键）
+- steering 队列显示 / abort（LONGRUN 路由词已备）
+- 真 pi 冒烟 ≤2 条（模型服务，最终验收）
+
+## arm-B 状态（2026-12-17 native-attach 交付）
+
+**native 客户端 19/19 全绿**（两臂合计 44/44）。`pibg attach` 默认走真 pi
+进程接管（`pi/extensions/xbj-session/client/`：takeover.mjs 机制层 +
+attach-core.mjs 可复用件 + attach.mjs 直构路径；pibg exec
+`dist/cli.js --no-session` + XBJ_SESSION_ATTACH_* 注入）。逃生口
+`XBJ_SESSION_ATTACH_CLIENT=legacy` 走旧影子客户端（attach-client.mjs 薄壳，
+b1/b4 验证仍通）。真 pi 冒烟（模型服务 真端点，1 条「只回复两个字」）
+/默认模型 回复/footer 模型名/←→视图/q 退出全通。
+
+对拍过程中发现并修的真缺口（曾柏 b12/b14 全挂）：
+
+- **扩展命令曾在 host 执行**（RemoteAgentSession.prompt 无脑 RPC）——host 的
+  RPC ui context 对 custom() 是 no-op，/seen 全屏弹不出。修：localRunner 模式
+  下 prompt 先判本地命令（与 agent-session._tryExecuteExtensionCommand 同构），
+  本地 runner + 本地 ctx（ctx.mode==="tui"）执行。
+- **b12-seen 的数据限制**（设计稿 §三.6）：捕获在 host 内存，客户端 store
+  空 → /seen 显示「尚无捕获」warning（命令本地执行 ✓，viewer 全屏通道由
+  b14-fx-overlay 独立验证）。
+
+历史注（保留防重踭）：arm-B 基线曾须等 attach-cluster 交付（中间态语法
+错误会弄挂 attach-client——14:23 实测），已于交付后完成迁移。

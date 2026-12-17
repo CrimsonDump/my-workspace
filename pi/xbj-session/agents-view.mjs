@@ -23,6 +23,11 @@
  *
  * 非 tty（管道 / 脚本调用）退化为纯文本列表后退出。registry 与 socket 约定
  * 同 bg_broker.py：$XBJ_SESSION_BROKER_DIR/registry.json、<sid>.sock。
+ *
+ * 两个入口：main（直跑 / pibg agents / runAgentsView 转入）与
+ * attachThenView（attach-client 终端直跑的入口，cluster 起）：attach 前预装
+ * stdin 监听并武装键所有权状态机，attach 正常退出后进程内转本视图——
+ * 与宿主视图 Enter 进会话（enterSession）同一条状态机路径，只是方向相反。
  */
 import fs from "node:fs";
 import os from "node:os";
@@ -30,7 +35,7 @@ import path from "node:path";
 import net from "node:net";
 import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
-import { attach, preload } from "./attach-client.mjs";
+import { attach, preload } from "../extensions/xbj-session/client/attach.mjs";
 
 // PI_OFFLINE：134 无外网出口，IM.run() 里 fire-and-forget 的版本检查 / 模型
 // 目录刷新 / 包更新检查的 fetch 会挂死（glibc DNS ~20s），挂起的请求还会让
@@ -270,6 +275,216 @@ function draw() {
 	process.stdout.write(lines.join("\n") + "\x1b[K");
 }
 
+const refresh = async () => {
+	rows = await snapshot();
+	if (cursor >= rows.length) cursor = Math.max(0, rows.length - 1);
+	status = "";
+	draw();
+};
+
+// 离开备用屏 → 进程内 attach（同终端；SDK/services 已预载，Enter 只剩
+// socket 连接 + 状态拉取 + IM init）→ 回来重绘列表。
+// stdin 契约：监听器全程不摘不挂（实测摘挂 + pause 的组合会让键入在线路
+// 规程里丢失）；raw 全程保持 on（IM 的 Terminal 进 stop 时恢复 wasRaw=on）；
+// IM 停止后 terminal.stop() pause 的 stdin 由这里 resume。
+// 键所有权（模块级 inAttach/imActive/exitPending 注释）：IM 运行中全丢、
+// IM 开始拆卸（onTeardown）起只认退出键、收尾点统一真退——否则「← 退出
+// 会话后立刻 q」撞进旧守卫的丢弃窗口（q 后不退，2026-12-17 pty 复现）。
+async function enterSession(row) {
+	process.stdout.write("\x1b[?1049l\x1b[?25h");
+	inAttach = true;
+	imActive = true;
+	exitPending = false;
+	let code = 0;
+	try {
+		({ code } = await attach({
+			socket: row.sock,
+			cwd: row.e.cwd || os.homedir(),
+			name: String(row.e.name || row.e.sessionId),
+			onTeardown: onAttachTeardown,
+		}));
+	} catch (e) {
+		code = 1;
+		status = `attach 出错：${String(e?.message || e).slice(0, 120)}`;
+	} finally {
+		imActive = false;
+		lastChunk = null;
+	}
+	inAttach = false;
+	if (exitPending) {
+		// attach 已收尾、process.exit 劫持已还原：这是真退出。拆卸期按下的
+		// 退出键在这里兑现（q→真退全程 <100ms 量级，实测见测试记录）
+		finishExit();
+		return;
+	}
+	process.stdin.setRawMode(true);
+	process.stdin.resume();
+	process.stdout.write("\x1b[?1049h\x1b[?25l");
+	if (code !== 0 && !status) status = `上次 attach 退出码 ${code}`;
+}
+
+async function onData(buf) {
+	if (imActive) {
+		lastChunk = buf; // IM 拥有键盘：丢弃，暂存给 onTeardown 回放（合并 chunk 场景）
+		return;
+	}
+	for (const ev of decodeKeys(buf.toString())) {
+		if (inAttach) {
+			// attach 分支内但 IM 已不拥有键盘（唤醒等待 / IM 拆卸中 / 收尾
+			// refresh）：只认退出键（延后真退），其余丢弃
+			if (ev === "q" || ev === "esc" || ev === "ctrlc") requestExit();
+			continue;
+		}
+		if (renaming) {
+			// 内联输入框：普通键入、退格；Enter 确认（pibg rename，sid 定位），
+			// Esc / Ctrl+C 取消；其余按键（含 jk/r/q、方向键）不再触发列表动作。
+			// renaming 逐事件检查：一个 chunk 里 "\x12abc" 也能先开框再收字。
+			if (ev === "enter") {
+				const sid = renaming.sid;
+				const old = renaming.old;
+				const name = renaming.buf.trim();
+				renaming = null;
+				if (!name) {
+					status = "名字为空，未改名";
+					draw();
+					continue;
+				}
+				const w = spawnSync("pibg", ["rename", sid, name], { encoding: "utf8" });
+				if (w.status !== 0) {
+					status = `重命名失败：${(w.stderr || w.stdout || w.error?.message || "").trim().split("\n").pop().slice(0, 80)}`;
+					draw();
+					continue;
+				}
+				rows = await snapshot();
+				const i = rows.findIndex((r) => r.e.sessionId === sid);
+				if (i >= 0) cursor = i;
+				if (cursor >= rows.length) cursor = Math.max(0, rows.length - 1);
+				status = `已重命名「${old}」→「${name}」`;
+				draw();
+			} else if (ev === "esc" || ev === "ctrlc") {
+				renaming = null;
+				draw();
+			} else if (ev === "backspace") {
+				renaming.buf = Array.from(renaming.buf).slice(0, -1).join("");
+				draw();
+			} else if (typeof ev === "string" && ev.length === 1) {
+				// 单字符事件 = 可打印键（命名事件都 ≥2 字符）
+				if (Array.from(renaming.buf).length < NAME_MAX) renaming.buf += ev;
+				draw();
+			}
+			continue; // up/down/ctrlr/tab/ignore 在输入框里无意义
+		}
+		if (ev === "up" || ev === "k") {
+			cursor = cursor > 0 ? cursor - 1 : rows.length - 1;
+			draw();
+		} else if (ev === "down" || ev === "j") {
+			cursor = cursor < rows.length - 1 ? cursor + 1 : 0;
+			draw();
+		} else if (ev === "r") {
+			await refresh();
+		} else if (ev === "ctrlr") {
+			// Ctrl+R（raw 0x12，与 r 刷新区分）：重命名光标处会话（列表只有运行中条目）
+			const row = rows[cursor];
+			if (!row) continue;
+			const cur = String(row.e.name || row.e.sessionId);
+			renaming = { sid: row.e.sessionId, old: cur, buf: cur };
+			draw();
+		} else if (ev === "ctrlx") {
+			// Ctrl+X（raw 0x18，与 r / Ctrl+R 区分）：强制停下光标处会话——
+			// spawnSync `pibg stop <sid>`（kill broker + registry 转 stopped）。
+			// 成功后刷新即走（stoppedAt 条目被 snapshot 过滤，该行消失）；
+			// 失败底栏报 pibg stderr 末行，列表不动。恢复是显式操作（pibg
+			// send 唤醒 / pi attach），状态行顺带给一条找回路径。
+			const row = rows[cursor];
+			if (!row) continue;
+			const name = String(row.e.name || row.e.sessionId);
+			const w = spawnSync("pibg", ["stop", row.e.sessionId], { encoding: "utf8" });
+			if (w.status !== 0) {
+				status = `停止失败：${(w.stderr || w.stdout || w.error?.message || "").trim().split("\n").pop().slice(0, 80)}`;
+				draw();
+				continue;
+			}
+			await refresh();
+			status = `已停止「${name}」（找回：pibg send ${name} "<消息>"，或 pibg list）`;
+			draw();
+		} else if (ev === "enter" || ev === "right" || ev === "l") {
+			// Enter / → / l 同一条进入路径（renaming 态在上面已拦：l 是普通字符）
+			if (attaching) continue;
+			const row = rows[cursor];
+			if (!row) continue;
+			attaching = true;
+			try {
+				// 列表只剩运行中条目：无唤醒分支（已停不进列表，找回走
+				// pibg send / pi attach / pibg adopt，见文件头）
+				await enterSession(row);
+				await refresh();
+			} finally {
+				attaching = false;
+			}
+		} else if (ev === "q" || ev === "esc" || ev === "ctrlc") {
+			requestExit(); // inAttach 时置 exitPending 等收尾真退，否则立即退
+		}
+	}
+}
+
+// stdin 监听器幂等安装：agents-view 直跑（main）与 attachThenView 预装共用
+// 同一个 onData——同一函数 .on 两次会双触发，必须挡。
+let stdinListenerInstalled = false;
+function ensureStdinListener() {
+	if (stdinListenerInstalled) return;
+	stdinListenerInstalled = true;
+	process.stdin.on("data", onData);
+	process.stdin.resume();
+}
+
+// 终端 standalone attach（attach-client main 的入口，cluster 补）：attach 前
+// 预装 stdin 监听并武装键所有权状态机——与 agents-view 宿主 Enter 进会话
+// （enterSession）同一条路径，差别只是方向相反（attach-client 直跑 → 退出
+// 会话后转视图；agents-view → 进会话后回列表）：
+//   ensureStdinListener：attach 全程在场，IM 拆卸窗口（drainInput 吞键）与
+//     收尾 snapshot 期间到达的键不再裸丢；
+//   imActive / inAttach / exitPending / lastChunk / onTeardown：见模块头注释
+//     ——IM 拥有键盘时全丢暂存，拆卸起只认退出键（→ exitPending），attach
+//     收尾后统一兑现：真退（finishExit）或进程内转视图（runAgentsView，
+//     SDK/监听器复用，无冷启动）。
+// attach 出错（断连等）原样抛回调用方（退 1，不进视图）。
+export async function attachThenView(opts = {}) {
+	if (!process.stdout.isTTY || !process.stdin.isTTY) {
+		await attach(opts); // 非 tty（脚本管道）：纯 attach（旧行为），不进视图
+		process.exit(0);
+	}
+	ensureStdinListener();
+	inAttach = true;
+	imActive = true;
+	exitPending = false;
+	let code = 0;
+	try {
+		({ code } = await attach({ ...opts, onTeardown: onAttachTeardown }));
+	} catch (e) {
+		imActive = false;
+		lastChunk = null;
+		inAttach = false;
+		throw e;
+	}
+	imActive = false;
+	lastChunk = null;
+	inAttach = false;
+	if (exitPending) {
+		// 拆卸窗口按下的退出键在这里兑现（process.exit 劫持已还原）：真退
+		finishExit();
+		return;
+	}
+	// 会话退出 ≠ 进程退出（CC 同款）：进程内转 pi agents 视图；q/Esc 才退。
+	// raw 恢复：IM 的 Terminal stop 把 raw 还给了 attach 前的值（终端直跑 =
+	// off），视图需要 raw on（同 enterSession 的收尾）。
+	process.stdin.setRawMode(true);
+	process.stdin.resume();
+	await runAgentsView();
+	// runAgentsView 挂好 stdin 监听即返回（事件循环归视图，退出由它的
+	// finishExit 直接 process.exit(0)）——这里挂住等它，返回即跟随退出。
+	await new Promise(() => {});
+}
+
 async function main() {
 	if (!process.stdout.isTTY || !process.stdin.isTTY) {
 		plainPrint(await snapshot());
@@ -283,160 +498,7 @@ async function main() {
 	process.stdout.write("\x1b[?1049h\x1b[?25l");
 	process.stdin.setRawMode(true);
 	draw();
-	const refresh = async () => {
-		rows = await snapshot();
-		if (cursor >= rows.length) cursor = Math.max(0, rows.length - 1);
-		status = "";
-		draw();
-	};
-
-	// 离开备用屏 → 进程内 attach（同终端；SDK/services 已预载，Enter 只剩
-	// socket 连接 + 状态拉取 + IM init）→ 回来重绘列表。
-	// stdin 契约：监听器全程不摘不挂（实测摘挂 + pause 的组合会让键入在线路
-	// 规程里丢失）；raw 全程保持 on（IM 的 Terminal 进 stop 时恢复 wasRaw=on）；
-	// IM 停止后 terminal.stop() pause 的 stdin 由这里 resume。
-	// 键所有权（模块级 inAttach/imActive/exitPending 注释）：IM 运行中全丢、
-	// IM 开始拆卸（onTeardown）起只认退出键、收尾点统一真退——否则「← 退出
-	// 会话后立刻 q」撞进旧守卫的丢弃窗口（q 后不退，2026-12-17 pty 复现）。
-	async function enterSession(row) {
-		process.stdout.write("\x1b[?1049l\x1b[?25h");
-		inAttach = true;
-		imActive = true;
-		exitPending = false;
-		let code = 0;
-		try {
-			({ code } = await attach({
-				socket: row.sock,
-				cwd: row.e.cwd || os.homedir(),
-				name: String(row.e.name || row.e.sessionId),
-				onTeardown: onAttachTeardown,
-			}));
-		} catch (e) {
-			code = 1;
-			status = `attach 出错：${String(e?.message || e).slice(0, 120)}`;
-		} finally {
-			imActive = false;
-			lastChunk = null;
-		}
-		inAttach = false;
-		if (exitPending) {
-			// attach 已收尾、process.exit 劫持已还原：这是真退出。拆卸期按下的
-			// 退出键在这里兑现（q→真退全程 <100ms 量级，实测见测试记录）
-			finishExit();
-			return;
-		}
-		process.stdin.setRawMode(true);
-		process.stdin.resume();
-		process.stdout.write("\x1b[?1049h\x1b[?25l");
-		if (code !== 0 && !status) status = `上次 attach 退出码 ${code}`;
-	}
-
-	const onData = async (buf) => {
-		if (imActive) {
-			lastChunk = buf; // IM 拥有键盘：丢弃，暂存给 onTeardown 回放（合并 chunk 场景）
-			return;
-		}
-		for (const ev of decodeKeys(buf.toString())) {
-			if (inAttach) {
-				// attach 分支内但 IM 已不拥有键盘（唤醒等待 / IM 拆卸中 / 收尾
-				// refresh）：只认退出键（延后真退），其余丢弃
-				if (ev === "q" || ev === "esc" || ev === "ctrlc") requestExit();
-				continue;
-			}
-			if (renaming) {
-				// 内联输入框：普通键入、退格；Enter 确认（pibg rename，sid 定位），
-				// Esc / Ctrl+C 取消；其余按键（含 jk/r/q、方向键）不再触发列表动作。
-				// renaming 逐事件检查：一个 chunk 里 "\x12abc" 也能先开框再收字。
-				if (ev === "enter") {
-					const sid = renaming.sid;
-					const old = renaming.old;
-					const name = renaming.buf.trim();
-					renaming = null;
-					if (!name) {
-						status = "名字为空，未改名";
-						draw();
-						continue;
-					}
-					const w = spawnSync("pibg", ["rename", sid, name], { encoding: "utf8" });
-					if (w.status !== 0) {
-						status = `重命名失败：${(w.stderr || w.stdout || w.error?.message || "").trim().split("\n").pop().slice(0, 80)}`;
-						draw();
-						continue;
-					}
-					rows = await snapshot();
-					const i = rows.findIndex((r) => r.e.sessionId === sid);
-					if (i >= 0) cursor = i;
-					if (cursor >= rows.length) cursor = Math.max(0, rows.length - 1);
-					status = `已重命名「${old}」→「${name}」`;
-					draw();
-				} else if (ev === "esc" || ev === "ctrlc") {
-					renaming = null;
-					draw();
-				} else if (ev === "backspace") {
-					renaming.buf = Array.from(renaming.buf).slice(0, -1).join("");
-					draw();
-				} else if (typeof ev === "string" && ev.length === 1) {
-					// 单字符事件 = 可打印键（命名事件都 ≥2 字符）
-					if (Array.from(renaming.buf).length < NAME_MAX) renaming.buf += ev;
-					draw();
-				}
-				continue; // up/down/ctrlr/tab/ignore 在输入框里无意义
-			}
-			if (ev === "up" || ev === "k") {
-				cursor = cursor > 0 ? cursor - 1 : rows.length - 1;
-				draw();
-			} else if (ev === "down" || ev === "j") {
-				cursor = cursor < rows.length - 1 ? cursor + 1 : 0;
-				draw();
-			} else if (ev === "r") {
-				await refresh();
-			} else if (ev === "ctrlr") {
-				// Ctrl+R（raw 0x12，与 r 刷新区分）：重命名光标处会话（列表只有运行中条目）
-				const row = rows[cursor];
-				if (!row) continue;
-				const cur = String(row.e.name || row.e.sessionId);
-				renaming = { sid: row.e.sessionId, old: cur, buf: cur };
-				draw();
-			} else if (ev === "ctrlx") {
-				// Ctrl+X（raw 0x18，与 r / Ctrl+R 区分）：强制停下光标处会话——
-				// spawnSync `pibg stop <sid>`（kill broker + registry 转 stopped）。
-				// 成功后刷新即走（stoppedAt 条目被 snapshot 过滤，该行消失）；
-				// 失败底栏报 pibg stderr 末行，列表不动。恢复是显式操作（pibg
-				// send 唤醒 / pi attach），状态行顺带给一条找回路径。
-				const row = rows[cursor];
-				if (!row) continue;
-				const name = String(row.e.name || row.e.sessionId);
-				const w = spawnSync("pibg", ["stop", row.e.sessionId], { encoding: "utf8" });
-				if (w.status !== 0) {
-					status = `停止失败：${(w.stderr || w.stdout || w.error?.message || "").trim().split("\n").pop().slice(0, 80)}`;
-					draw();
-					continue;
-				}
-				await refresh();
-				status = `已停止「${name}」（找回：pibg send ${name} "<消息>"，或 pibg list）`;
-				draw();
-			} else if (ev === "enter" || ev === "right" || ev === "l") {
-				// Enter / → / l 同一条进入路径（renaming 态在上面已拦：l 是普通字符）
-				if (attaching) continue;
-				const row = rows[cursor];
-				if (!row) continue;
-				attaching = true;
-				try {
-					// 列表只剩运行中条目：无唤醒分支（已停不进列表，找回走
-					// pibg send / pi attach / pibg adopt，见文件头）
-					await enterSession(row);
-					await refresh();
-				} finally {
-					attaching = false;
-				}
-			} else if (ev === "q" || ev === "esc" || ev === "ctrlc") {
-				requestExit(); // inAttach 时置 exitPending 等收尾真退，否则立即退
-			}
-		}
-	};
-
-	process.stdin.on("data", onData);
-	process.stdin.resume();
+	ensureStdinListener();
 }
 
 // 可导出的入口（attach-client r-fix 起用）：终端路径 attach 退出（← 等）后

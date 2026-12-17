@@ -38,7 +38,15 @@ def sse(obj):
 
 
 def route(messages):
-    """按最后一条 user 消息选响应脚本。返回 list[dict]（delta 序列 + 元数据）。"""
+    """按请求状态选响应脚本。返回 list[dict]（delta 序列 + 元数据）。
+
+    优先看工具结果状态：OpenAI 格式里 assistant(tool_calls) 之后跟 role=="tool"
+    的消息 = 工具已执行完等收尾 → 固定回「收到」（否则按最后 user 路由词
+    死循环工具调用——2026-12-17 对拍实测踩过）。"""
+    tail = [m for m in (messages or []) if isinstance(m, dict)]
+    if tail and tail[-1].get("role") == "tool":
+        return [{"delta": {"content": "收到"}}, {"finish_reason": "stop"}]
+
     last_user = ""
     for m in reversed(messages or []):
         if m.get("role") == "user":
@@ -58,6 +66,15 @@ def route(messages):
             {"delta": {"reasoning_content": "用户要测思考块。"}, "sleep": 0.05},
             {"delta": {"content": "思考完成，正文如下。"}},
             {"delta": {"content": text[5:].strip() or "收到"}},
+            {"finish_reason": "stop"},
+        ]
+    if text.startswith("BIG"):
+        # ~600 token 中文长文（×N 轮即可超过 keepRecentTokens，让 /compact 有东西可压）
+        para = "这是一段用于压缩测试的填充正文，包含足量的字符以累计可观的token计数。" * 18
+        return [
+            {"delta": {"content": para[:len(para) // 2]}},
+            {"delta": {"content": para[len(para) // 2:]}},
+            {"delta": {"content": "BIG完。"}},
             {"finish_reason": "stop"},
         ]
     if text.startswith("LONGSTREAM"):
@@ -92,6 +109,34 @@ def route(messages):
                                     {"path": "FIXTURE-README", "offset": 1, "limit": 3}
                                 )
                             },
+                        }
+                    ]
+                }
+            },
+            {"finish_reason": "tool_calls"},
+        ]
+    if text.startswith("TOOLCALL-FX"):
+        # host 侧扩展 UI 转发链路（layer-2）：调 fixture 扩展的 fx_ui 工具。
+        # notify 类 fire-and-forget（无交互）；confirm 会阻塞等客户端回答。
+        return [
+            {
+                "delta": {
+                    "tool_calls": [
+                        {
+                            "index": 0,
+                            "id": "call-fixture-fx",
+                            "type": "function",
+                            "function": {"name": "fx_ui", "arguments": ""},
+                        }
+                    ]
+                }
+            },
+            {
+                "delta": {
+                    "tool_calls": [
+                        {
+                            "index": 0,
+                            "function": {"arguments": json.dumps({"kind": "notify"})},
                         }
                     ]
                 }
