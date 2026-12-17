@@ -732,13 +732,24 @@ class Broker:
         os.makedirs(broker_dir(), exist_ok=True)
 
         pi_bin = os.environ.get("XBJ_SESSION_PI_BIN") or os.path.join(HOME, ".local", "bin", "pi")
-        self.pi_cmd = [pi_bin, "--mode", "rpc", "--session-id", self.sid]
+        # --session-id <sid>（默认；桶内可按 id 找到）或 --session <path>
+        # （pi --session <路径> 收编的会话：文件可能不在任何桶里，只能按路径开）
+        if e.get("sessionPath"):
+            self.pi_cmd = [pi_bin, "--mode", "rpc", "--session", str(e["sessionPath"])]
+        else:
+            self.pi_cmd = [pi_bin, "--mode", "rpc", "--session-id", self.sid]
         if e.get("name"):
             self.pi_cmd += ["-n", str(e["name"])]
         if e.get("model"):
             self.pi_cmd += ["--model", str(e["model"])]
         if e.get("sessionDir"):
             self.pi_cmd += ["--session-dir", str(e["sessionDir"])]
+        if e.get("piArgs"):
+            # 第 6 步：组合形状的透传 flag（--model/-e/--thinking/未知长
+            # flag…），仅本次 spawn 有效（ensure_hosted / cmd_new 在 socket
+            # 就绪后即从 entry 清掉，非粘滞）。--api-key 已在 pibg 侧拦下，
+            # 不会经这里落到日志的 argv 回显里。
+            self.pi_cmd += [str(x) for x in e["piArgs"]]
         env = _broker_env()  # scrub launcher's session identity even for a directly-started broker
         env.update(
             {

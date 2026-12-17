@@ -4,24 +4,46 @@
 # 设计文档 pi/docs/xbj-session-design.md）并立即 exec attach 客户端
 # （InteractiveMode 完全体 TUI）——退出即走、会话照跑，关 pane / tab /
 # zellij / 终端都不死。zellij 内外（任何 tty）同一行为。第 5 步起交互
-# 续会（-c/--continue、--session-id）同样默认托管（纯形状；详见下）。
+# 续会话（-c/--continue、--session-id）同样默认托管；第 6 步（2026-12-17
+# 晚）组合形状也走托管：续会话参数与其他 flag 混用（pi -c --model x）以
+# 及带 flag 的裸启动（pi --model x）不再透传成前台会话——「所有交互会话
+# 默认后台可 attach」。
 #
 # 逃生口（沿用现名，不改 XBJ_*）：XBJ_SESSION=0 = 本次前台直跑真 pi；
 # PI_BG=0 是同一逃生口的旧名兼容（zpi 时代的存量会话与脚本注入的是它）。
 #
-# 透传白名单（不经托管，直跑真 pi）：
-#   - pi 子命令（install/remove/update/config/auth/mcp/export/…）
-#   - 非交互 / 恢复类 flag：--mode/-p/--print/--no-session/--session/
-#     --fork/--export/-e/--extension（组合形状的 -c/-r/--session-id 也透传，
-#     见下方续会话分支）
+# 透传白名单（不经托管，直跑真 pi；flag 面从本机 pi 的 dist/cli/args.js
+# 逐条核对，别凭记忆改）：
+#   - pi 子命令（install/remove/update/config/auth/mcp/export/…）与
+#     -h/--help/-v/--version/--list-models（任意位置出现都算）
+#   - 本质非交互 / 会动摇托管根基的 flag（任意位置）：
+#     --mode（含 = 形式）、-p/--print、--fork、--export、--list-models、
+#     --agent-dir（换 settings/auth/sessions 根基，registry 跟不上）
+#   - 有歧义/危险的组合（口径见 README 已知边界）：
+#     --no-session（原生在 inMemory 分支会静默丢掉 -c/-r：续会话语义自相
+#       矛盾；托管它得先造「无持久化会话」语义，v1 透传保持原生行为）
+#     --api-key（秘密：托管链路会把 piArgs 落 registry.json 和 broker 日志）
+#     --session-id 与 -c/-r/--session 同现（原生直接报错，透传让它报）
+#     未知短选项（原生报 Unknown option，本来也起不了会话）
 #   - 后台会话内（XBJ_SESSION_SESSION_ID / ZPI_SESSION_ID）再起 pi
 #   - stdin / stdout 任一不是 tty（原生规则：管道 = print 模式）
-#   - 任何以 - 开头的参数（-- 之前）：交给原生 pi 处理 flag、报错、
-#     -n/--model/--thinking 等；托管路径只吃纯消息参数
-#   - 例外（第 5 步，交互续会话也托管）：纯形状的 -c/--continue、
-#     --session-id X、-r/--resume 走 pibg（continue 解析 cwd 最新会话 /
-#     resume 全屏选择器选目标；均经 ensure_hosted 托管 attach：在册活着
-#     直接进 / 不在册收编 / 已停唤醒，绝不双开），剩余词作初始 prompt
+#   - pibg 以 75 退出（托管 spawn 失败：pi 拒了 flag / 模型）→ 拿原始参数
+#     回退前台直跑，让原生报真错——其余非零码不回退（前台占用拒绝等场景
+#     回退反而会造成双开）
+#
+# 托管路径（tty 交互）：原始 argv 原样放进 `--` 之后的片段交给 pibg，
+# flag 拆分/值吞噬规则由 pibg 的 parse_pi_fragment 按同一张 args.js 表
+# 复刻（wrapper 只做「有没有透传类 flag + 哪类选择器」的标量分类）：
+#   - 纯/组合 -c/--continue、--session-id X（含 = 形式的便利写法）
+#     → pibg continue（cwd 最新会话；桶空 = 新开）
+#   - 纯/组合 -r/--resume → pibg resume（托管版全屏选择器）
+#   - 纯/组合 --session <path|id> → pibg session（路径/精确/前缀解析；
+#     跨项目命中直接原目录续，不 fork——有意偏离）
+#   - 裸 pi（含 --model/-e/--thinking/--verbose/未知长 flag（扩展 flag，
+#     如 --plan）等转发型 flag 与消息词）→ pibg new --attach
+#   组合形状里与选择器同现的转发型 flag（--model/-e/--session-dir/…）由
+#   pibg 写进 entry.piArgs，broker 拼进 spawn 的 pi 的 argv（仅本次 spawn
+#   生效，非粘滞）；活会话不重启，附加参数打提示不生效。
 # 安装时 pibg 与本 wrapper 必须同为 socket 版（install.sh 保证；混装会在
 # 交互启动路径上挂掉）。原启动器备份在 ~/.local/bin/pi.fg-legacy。
 NODE="$HOME/.local/pi-node/bin/node"
@@ -31,7 +53,11 @@ export PATH="$HOME/.local/pi-node/bin:$PATH"
 real_pi() {
 	# XBJ_SESSION_FG=1：标记「经 wrapper 前台直跑」——pibg 的前台占用检测
 	# 读 /proc/environ（pi 设 process.title 后 cmdline 里的 flag 不可见，
-	# 只能走 environ；broker 的 pi 带 XBJ_SESSION_SESSION_ID，不会误伤）
+	# 只能走 environ；broker 的 pi 带 XBJ_SESSION_SESSION_ID，不会误伤）。
+	# XBJ_SESSION_PI_BIN：测试钩子（broker 同款），生产环境不设。
+	if [ -n "$XBJ_SESSION_PI_BIN" ]; then
+		XBJ_SESSION_FG=1 exec "$XBJ_SESSION_PI_BIN" "$@"
+	fi
 	XBJ_SESSION_FG=1 exec "$NODE" "$CLI" "$@"
 }
 
@@ -54,113 +80,102 @@ case "$1" in
 	-h|--help|-v|--version|--list-models|install|remove|uninstall|update|list|config|auth|mcp|export)
 		real_pi "$@" ;;
 esac
-# convert ONLY genuinely fresh interactive starts: any flag that means
-# non-interactive or resume-ish (--mode rpc/json, --print, --session …)
-# passes straight through — hosting a headless pi in a pane is nonsense.
-# (-c/--continue/--session-id/-r/--resume are handled below, in the tty
-# block: their PURE shapes host/run with a hint, any combination with
-# other flags still lands here = native passthrough.)
-for a in "$@"; do
-	case "$a" in
-		--mode|--mode=*|-p|--print|--no-session|--session|--fork|--export|-e|--extension)
-			real_pi "$@" ;;
-	esac
-done
+
+# ---- 第 6 步：argv 分类（只产标量，不动 "$@"）----------------------------
+# p=1：出现透传类 flag（含未知短选项）→ 整条透传原生
+# s：选择器字母（可多现；c/r/S=--session/I=--session-id/E=--session-id=X
+#    的 wrapper 便利形式）。原生优先级 --session > -r > -c（--session-id
+#    与它们同现是原生报错）。值吞噬规则逐条对齐 args.js：已知值 flag
+#    无条件吞下一 token（--model -c 里 -c 是值不是选择器）；未知长 flag
+#    仅当下一 token 不以 -/@ 开头才吞；-- 后全是消息，停止扫描。
+# 在 $( ) 子 shell 里跑：shift 只影响副本，原 "$@" 原样留给 pibg / 回退。
+classify() {
+	p=0; s=""; dd=0
+	while [ $# -gt 0 ]; do
+		if [ "$dd" = 1 ]; then
+			break
+		fi
+		case "$1" in
+			--) dd=1 ;;
+			# —— 透传类（出现即整条透传；--mode/--agent-dir 的值不用吞，
+			#    p=1 已短路路由）——
+			--mode|--mode=*|-p|--print|--no-session|--fork|--export|--api-key|--list-models|-h|--help|-v|--version|--agent-dir)
+				p=1 ;;
+			# —— 选择器（值存在才算；缺失时原生落 unknownFlags 报错，
+			#    交给下面未知长 flag 的转发/回退链处理）——
+			-c|--continue) s="${s}c" ;;
+			-r|--resume) s="${s}r" ;;
+			--session)   if [ $# -ge 2 ]; then s="${s}S"; shift; fi ;;
+			--session-id) if [ $# -ge 2 ]; then s="${s}I"; shift; fi ;;
+			--session-id=*) if [ "$1" != "--session-id=" ]; then s="${s}E"; else p=1; fi ;;
+			# —— 已知转发型值 flag：无条件吞值（存在时）——
+			--provider|--model|--system-prompt|--append-system-prompt|--name|-n|--models|--session-dir|--tools|-t|--exclude-tools|-xt|--thinking|--extension|-e|--skill|--prompt-template|--theme|--use-theme|--tui-mode)
+				[ $# -ge 2 ] && shift ;;
+			# —— 未知长 flag（可能是扩展注册的，如 --plan）：转发给 spawn
+			#    的 pi 晚校验；值吞噬同原生（下一 token 不以 - 或 @ 开头才算值）
+			--*)
+				if [ $# -ge 2 ]; then
+					case "$2" in
+						-*|@*) : ;;
+						*) shift ;;
+					esac
+				fi ;;
+			# —— 未知短选项：原生报 Unknown option，透传让它报
+			-*) p=1 ;;
+		esac
+		shift
+	done
+	echo "$p $s"
+}
+cls=$(classify "$@")
+p=${cls%% *}; s=${cls#* }
+
+# 任何透传类 flag → 原生（flag 语义、报错、--no-session 的临时会话全留给原生）
+[ "$p" = 1 ] && real_pi "$@"
+
 # already inside a hosted background session (xbj-session or legacy zpi): plain pi
 [ -n "$XBJ_SESSION_SESSION_ID" ] && real_pi "$@"
 [ -n "$ZPI_SESSION_ID" ] && real_pi "$@"
 
-# bare interactive start = spawn a broker-hosted session + attach.
+# 选择器互斥：--session-id 与 -c/-r/--session 同现 = 原生报错，透传让它报
+case "$s" in
+	*I*) case "$s" in *c*|*r*|*S*) real_pi "$@" ;; esac ;;
+esac
+
+# bare interactive start / interactive resume = broker-hosted session + attach.
 # Interactive is only real when both stdin and stdout are ttys (native rule:
-# a pipe on either side means print mode → passthrough). Before `--`, any
-# dash-leading arg goes to real pi (native flag handling/-n/errors); after
-# `--` everything is a message.
+# a pipe on either side means print mode → passthrough).
 if [ -t 0 ] && [ -t 1 ]; then
-	# —— 交互续会话（第 5 步）：纯形状接管，组合形状透传 ——
-	case "$1" in
-		-c|--continue)
-			first="$1"; shift
-			dashdash=0
-			for a in "$@"; do
-				if [ "$dashdash" = 0 ]; then
-					case "$a" in
-						--) dashdash=1 ;;
-						-*) set -- "$first" "$@"; real_pi "$@" ;;
-					esac
-				fi
+	# pibg 以 75 退出 = 托管 spawn 失败（pi 拒了 flag/模型）→ 拿原始参数
+	# 回退前台直跑让原生报真错；其他非零码原样退出（如前台占用拒绝——
+	# 那种场景回退 = 对同一会话文件双开）。attach 客户端的退出码原样透传。
+	# 注意：本函数自己的 $1.. 是拼好的 pibg argv（[子命令 … --] + 用户原始
+	# argv），回退要的是 -- 之后的原始 argv，先剥掉前缀。
+	run_pibg() {
+		pibg "$@"
+		rc=$?
+		if [ "$rc" -eq 75 ]; then
+			echo "pi: 托管拉起失败（pi 拒绝了参数？见上方 pibg 报错），回退前台直跑。" >&2
+			while [ $# -gt 0 ]; do
+				[ "$1" = "--" ] && shift && break
+				shift
 			done
-			# 托管续会：pibg continue 解析当前 cwd 最新会话（在册活着直接用 /
-			# 不在册 adopt / 已停唤醒，hosting.lock + 前台占用检测防双开）后
-			# attach；剩余词作初始 prompt（原生 pi -c <msgs> 同语义）。`--`
-			# 后的词全归 pibg（parse_opts 自己消化分隔符，无需预删）。
-			exec pibg continue "$@"
-			;;
-		--session-id)
-			[ "$#" -ge 2 ] || real_pi "$@" # 缺值：交给原生报错
-			first="$1"; sid="$2"; shift 2
-			dashdash=0
-			for a in "$@"; do
-				if [ "$dashdash" = 0 ]; then
-					case "$a" in
-						--) dashdash=1 ;;
-						-*) set -- "$first" "$sid" "$@"; real_pi "$@" ;;
-					esac
-				fi
-			done
-			exec pibg continue --sid "$sid" "$@"
-			;;
-		--session-id=*)
-			sid="${1#--session-id=}"
-			[ -n "$sid" ] || real_pi "$@" # 空值：交给原生报错
-			first="$1"; shift
-			dashdash=0
-			for a in "$@"; do
-				if [ "$dashdash" = 0 ]; then
-					case "$a" in
-						--) dashdash=1 ;;
-						-*) set -- "$first" "$@"; real_pi "$@" ;;
-					esac
-				fi
-			done
-			exec pibg continue --sid "$sid" "$@"
-			;;
-		-r|--resume)
-			first="$1"; shift
-			dashdash=0
-			for a in "$@"; do
-				if [ "$dashdash" = 0 ]; then
-					case "$a" in
-						--) dashdash=1 ;;
-						-*) set -- "$first" "$@"; real_pi "$@" ;;
-					esac
-				fi
-			done
-			# 托管版选择器（pibg resume）：列出当前 cwd 的会话（含托管状态：
-			# ● 运行中 / ○ 已停 / · 不在册），选中 → ensure_hosted → 托管 attach
-			# （pi -c 同款语义，绝不双开）；剩余词作初始 prompt（原生
-			# pi -r <msgs> 同形）。原生选择器不感知托管态、选完走前台直跑——与
-			# 「所有交互会话默认后台托管」冲突，故纯形状不再透传（取舍见设计
-			# 文档第 5 步 + r-fix 一节）。
-			exec pibg resume "$@"
-			;;
-	esac
-	dashdash=0
-	for a in "$@"; do
-		if [ "$dashdash" = 0 ]; then
-			case "$a" in
-				--) dashdash=1 ;;
-				-*) real_pi "$@" ;;
-			esac
+			real_pi "$@"
 		fi
-	done
-	: # 不打印提示行：attach 客户端立即接管屏幕（会话身份见 TUI 标题与 /session；找回会话用 pi agents）
-	if sid=$(pibg new --print-sid --name "$(basename "$PWD")" --cwd "$PWD") && [ -n "$sid" ]; then
-		# `pi -- <msgs>`: drop the separator, everything after it is a message
-		if [ "${1-}" = "--" ]; then shift; fi
-		exec pibg attach "$sid" "$@"
-	fi
-	echo "pi: 后台托管拉起失败，回退前台直跑（详见上方 pibg 报错）。" >&2
-	real_pi "$@"
+		exit "$rc"
+	}
+	# 选择器优先级（同原生 createSessionManager）：--session > -r > -c >
+	# --session-id（互斥已在上面临走）；E（--session-id=X）只在无其他
+	# 选择器时算数（原生不认 = 形式，那是 wrapper 的便利写法）
+	case "$s" in
+		*S*) run_pibg session -- "$@" ;;
+		*r*) run_pibg resume -- "$@" ;;
+		*c*|*I*|*E*) run_pibg continue -- "$@" ;;
+		*)
+			# 裸启动：flag（转发型 + 未知长 flag）与消息词全在片段里，
+			# pibg new 拆分（-n 提作登记名；flag → entry.piArgs）
+			run_pibg new --attach --name "$(basename "$PWD")" --cwd "$PWD" -- "$@" ;;
+	esac
 fi
 
 real_pi "$@"

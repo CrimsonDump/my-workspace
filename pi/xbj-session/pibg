@@ -40,16 +40,23 @@ Usage:
     pibg attach <name|sessionId> [msgs...] # attach 完全体 TUI（退出即走，会话照跑；
                                           #   msgs 依次作为初始 prompt，wrapper 默认化用它；
                                           #   stopped / 不在册的会话 id 自动唤醒或收编托管）
-    pibg continue [--sid X] [msgs...]     # pi -c / --session-id 的托管续会话：解析目标
+    pibg continue [--sid X] [--] [pi-args…]  # pi -c / --session-id 的托管续会话：解析目标
                                           #   （无 --sid = 当前 cwd 最新会话，原生
                                           #   findMostRecentSession 同规则；桶空 = 新开）
                                           #   → 托管（在册活着直接用，不在册 adopt，
-                                          #   已停唤醒）→ attach；msgs 作初始 prompt
-    pibg resume [msgs...]                # pi -r / --resume 的托管续会话：全屏选择器
+                                          #   已停唤醒）→ attach；`--` 后的词是 pi 的
+                                          #   原始 argv 片段（组合形状）：flag 透传给
+                                          #   spawn 的 pi（--model/-e/--thinking/…），
+                                          #   消息词作初始 prompt，选择器 flag 吃掉
+    pibg resume [--] [pi-args…]            # pi -r / --resume 的托管续会话：全屏选择器
                                           #   列出当前 cwd 的会话（含托管状态：运行中 /
                                           #   已停 / 不在册），选中 → ensure_hosted →
                                           #   attach（同 continue 语义）；非 tty 列文本
-                                          #   表；msgs 作初始 prompt
+                                          #   表；pi-args 片段同 continue
+    pibg session [--] --session <p|i> …    # pi --session <path|id> 的托管版：按路径 /
+                                          #   精确 id / 前缀 id 解析（当前桶→全局，全局
+                                          #   匹配直接原目录续，不 fork——有意偏离）；
+                                          #   其余 pi-args 片段同 continue
     pibg adopt [sid] [--name N]           # 把前台 pi 会话收编进登记表（stopped，
                                           #   pibg send / pi attach 唤醒（pi agents 只显示运行中）；省略 sid
                                           #   = 当前 cwd 最新会话）
@@ -86,8 +93,178 @@ import bg_broker as bg  # noqa: E402  (path set above)
 HOME = os.path.expanduser("~")
 
 
-def die(msg: str) -> None:
-    sys.exit(f"pibg: {msg}")
+def die(msg: str, code: int = 1) -> None:
+    """退出并报错。code=1 时与旧行为一致（消息作 sys.exit 参数，stderr + rc 1）；
+    其他码（目前只有 75 = 托管 spawn 失败）走 _die_code——wrapper 据此回退原生重放。"""
+    if code == 1:
+        sys.exit(f"pibg: {msg}")
+    _die_code(f"pibg: {msg}", code)
+
+
+def _die_code(msg: str, code: int) -> None:
+    """带退出码的 die（exit 75 = 托管 spawn 失败，wrapper 据此回退原生重放）。"""
+    print(msg, file=sys.stderr)
+    sys.exit(code)
+
+
+# ---------------------------------------------------------------------------
+# pi argv 片段解析（第 6 步：组合形状托管）
+#
+# 规则逐条对着本机 pi 的 dist/cli/args.js（2026-12-17 版）抄的，别凭记忆改：
+#   - 已知值 flag 一律「无条件吞噬下一 token（存在时）」——`pi --model -c` 里
+#     -c 是 --model 的值，不是选择器；
+#   - 值缺失（flag 在末尾）不报错也不吞：原生落入 unknownFlags 分支（扩展
+#     加载后晚报 Unknown option），这里同样原样转发，让 spawn 的 pi 报——
+#     wrapper 的 75 回退会把同参数交给原生 pi 重放，用户看到的就是原生报错；
+#   - 未知长 flag（--plan 这类扩展 flag）原样转发，值吞噬同原生：下一个
+#     token 不以 - 或 @ 开头才算它的值；
+#   - `--` 后全是消息（含后续的 -- 字面量）；@file 当消息词走（wrapper 的
+#     既有口径，attach 初始消息不展开文件内容——README 已知边界）。
+# 选择器（-c/-r/--session-id/--session）在这里吃掉：调用方已解析出目标，
+# 转发它们会让 spawn 的 pi 重新选会话（原生优先级 -c 高于 --session-id，
+# 会续错会话）。
+# ---------------------------------------------------------------------------
+
+PI_SELECTOR_FLAGS = frozenset({"-c", "--continue", "-r", "--resume"})
+
+# args.js 里「i+1<len 即吞值」的已知 flag（--mode/--use-theme/--tui-mode 的
+# 守卫版也按无条件吞处理——违规组合在 pi 侧同款报错）
+PI_VALUE_FLAGS = frozenset(
+    {
+        "--provider", "--model", "--api-key", "--system-prompt", "--append-system-prompt",
+        "--name", "-n", "--session", "--session-id", "--session-dir", "--models",
+        "--tools", "-t", "--exclude-tools", "-xt", "--thinking", "--export", "--extension",
+        "-e", "--skill", "--prompt-template", "--theme", "--use-theme", "--tui-mode",
+    }
+)
+
+PI_BOOL_FLAGS = frozenset(
+    {
+        "--no-tools", "-nt", "--no-builtin-tools", "-nbt", "--no-extensions", "-ne",
+        "--no-mcp", "--no-skills", "-ns", "--no-prompt-templates", "-np", "--no-themes",
+        "--no-context-files", "-nc", "--verbose", "--approve", "-a", "--no-approve",
+        "-na", "--offline",
+    }
+)
+
+# 本质非交互 / 会动摇托管根基的 flag：不进托管。wrapper 已在更早一层把
+# 这些形状透传原生，这里兜「直用 pibg」的人。--api-key 是秘密：piArgs 会落
+# registry.json（spawn 前落盘）和 broker 日志的 argv 回显，不收。
+PI_BLOCKED_FLAGS = frozenset(
+    {
+        "-p", "--print", "--no-session", "--fork", "--export", "--api-key",
+        "--list-models", "-h", "--help", "-v", "--version", "--agent-dir",
+    }
+)
+
+# 原生 assertValidSessionId（session-manager.js）：字母数字开头结尾，
+# 中间可有 - _ .
+VALID_SID_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$")
+
+
+def parse_pi_fragment(words: list[str], strip_name: bool = False) -> tuple[list[str], list[str], dict[str, Any]]:
+    """把 pi 的原始 argv 片段拆成（透传给 spawn pi 的 flag，初始消息，类型化信息）。
+    strip_name=True 时 -n/--name 对不进 pi_args（cmd_new 用：broker 自己加 -n）。
+    类型化信息：sid（--session-id 的值）、session（--session 的值）、
+    session_dir（--session-dir 的值，pibg 自己要用来找会话文件 + 写进 entry）、
+    name（最后一个 -n 的值）。"""
+    pi_args: list[str] = []
+    messages: list[str] = []
+    sid: str | None = None
+    session_arg: str | None = None
+    session_dir: str | None = None
+    name: str | None = None
+    i, n = 0, len(words)
+    while i < n:
+        a = words[i]
+        if a == "--":
+            messages.extend(words[i + 1 :])
+            break
+        if a in PI_SELECTOR_FLAGS:
+            i += 1
+            continue
+        if a == "--session-id" and i + 1 < n:
+            sid = words[i + 1]
+            i += 2
+            continue
+        if a == "--session" and i + 1 < n:
+            session_arg = words[i + 1]
+            i += 2
+            continue
+        if a.startswith("--session-id="):
+            # 原生不认 = 形式（落 unknownFlags）；wrapper 第 5 步起把它当
+            # 便利形式收编——空值留给原生报错（wrapper 已透传，这里兜直用）
+            v = a.split("=", 1)[1]
+            if v:
+                sid = v
+            else:
+                die("--session-id= 需要非空值（原生不认该形式，会报 Unknown option）")
+            i += 1
+            continue
+        if a == "--session-dir" and i + 1 < n:
+            session_dir = words[i + 1]
+            i += 2
+            continue
+        if a == "--mode" or a.startswith("--mode="):
+            die(f"{a} 是非交互 flag，不进托管（直跑 pi，或 XBJ_SESSION=0 pi）")
+        if a in PI_BLOCKED_FLAGS:
+            die(f"{a} 不进托管（非交互 / 秘密 / 换 agent 根基的 flag，wrapper 已把这类形状透传原生；直用 pibg 请改走 pi）")
+        if a in PI_VALUE_FLAGS:
+            if i + 1 < n:
+                v = words[i + 1]
+                if a in ("-n", "--name"):
+                    name = v
+                    if not strip_name:
+                        pi_args += [a, v]
+                else:
+                    pi_args += [a, v]
+                i += 2
+            else:
+                pi_args.append(a)  # 值缺失：原生落 unknownFlags 晚报错，照转
+                i += 1
+            continue
+        if a in PI_BOOL_FLAGS:
+            pi_args.append(a)
+            i += 1
+            continue
+        if a.startswith("--"):
+            # 未知长 flag：可能是扩展注册的（--plan 等）——原样转发，值吞噬同原生
+            if "=" not in a and i + 1 < n and not words[i + 1].startswith("-") and not words[i + 1].startswith("@"):
+                pi_args += [a, words[i + 1]]
+                i += 2
+            else:
+                pi_args.append(a)
+                i += 1
+            continue
+        if a.startswith("-"):
+            die(f"未知短选项 {a}（原生 pi 报 Unknown option；pibg 直用请修正后重试）")
+        messages.append(a)  # 含 @file：wrapper 既有口径（attach 初始消息文本）
+        i += 1
+    return pi_args, messages, {"sid": sid, "session": session_arg, "session_dir": session_dir, "name": name}
+
+
+def broker_log_tail(sid: str, max_lines: int = 15) -> str:
+    """broker 日志尾部（spawn 失败时并进报错——pi 拒了 flag / 模型时的真错
+    在这里，不在 pibg 自己的输出里）。"""
+    try:
+        with open(bg.log_path_for(sid), encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+        return "\n".join(lines[-max_lines:]) or "(空日志)"
+    except OSError:
+        return "(无日志)"
+
+
+_UNSET = object()  # ensure_hosted 的 pi_args 哨兵：不关心启动参数的调用方（attach/wake）
+
+
+def spawn_failed(sid: str, sock_path: str, why: str) -> None:
+    """托管 spawn 失败的统一收尾：杀干净、标停、带 pi 日志尾以 75 退出
+    （wrapper 见 75 会拿原始参数回退原生重放，让原生报真错）。"""
+    tail = broker_log_tail(sid)
+    bg.kill_broker(sid)
+    drop_socket_file(sock_path)
+    bg.update_entry(sid, stoppedAt=bg.now_ms(), stoppedReason=f"hosted spawn failed: {why}", piArgs=None)
+    _die_code(f"托管拉起失败（{why}）。pi 启动日志尾部：\n{tail}", 75)
 
 
 # ---------------------------------------------------------------------------
@@ -193,9 +370,12 @@ def agent_dir() -> str:
     return os.environ.get("PI_CODING_AGENT_DIR") or os.path.join(HOME, ".pi", "agent")
 
 
-def bucket_dir_for(cwd: str) -> str:
-    """cwd → <agentDir>/sessions/<桶名>。原生转义：去首斜杠后 [/\:]→"-"，
-    两端包 "--"，点号、下划线原样保留（--cwd-路径连字符化--）。"""
+def bucket_dir_for(cwd: str, session_dir: str | None = None) -> str:
+    """cwd → 会话目录。默认 <agentDir>/sessions/<桶名>（原生转义：去首斜杠后
+    [/\:]→"-"，两端包 "--"，点号、下划线原样）；显式 --session-dir 时原生
+    语义为该目录顶层、无桶子目录（README 已知边界有记）。"""
+    if session_dir:
+        return session_dir
     safe = "--" + re.sub(r"[/\\:]", "-", os.path.abspath(cwd).lstrip("/")) + "--"
     return os.path.join(agent_dir(), "sessions", safe)
 
@@ -247,12 +427,13 @@ def sid_of_filename(fn: str) -> str | None:
     return sid if sep and sid else None
 
 
-def find_session_file_by_sid(sid: str, cwd: str) -> str | None:
-    """按 sid 找会话文件：先当前 cwd 桶（原生 findById 同域），再全
-    sessions/ 按文件名后缀兜底（adopt 的通用入口；--session-id 指到别的
-    目录的会话时也走这里——原生会新建同 id 会话，我们选择收编既有的，
-    语义见设计文档第 5 步）。文件名命中后仍读 header 校验 id。"""
-    d = bucket_dir_for(cwd)
+def find_session_file_by_sid(sid: str, cwd: str, session_dir: str | None = None) -> str | None:
+    """按 sid 找会话文件：先当前 cwd 桶（--session-dir 时为该目录顶层，
+    原生 findById 同域），再全 sessions 按文件名后缀兜底（adopt 的通用
+    入口；--session-id 指到别的目录的会话时也走这里——原生会新建同 id
+    会话，我们选择收编既有的，语义见设计文档第 5 步）。文件名命中后仍读
+    header 校验 id。"""
+    d = bucket_dir_for(cwd, session_dir)
     try:
         for fn in sorted(os.listdir(d)):
             if not fn.endswith(".jsonl"):
@@ -263,29 +444,32 @@ def find_session_file_by_sid(sid: str, cwd: str) -> str | None:
                 return p
     except OSError:
         pass
-    root = os.path.join(agent_dir(), "sessions")
-    try:
-        for bucket in sorted(os.listdir(root)):
-            bd = os.path.join(root, bucket)
-            if not os.path.isdir(bd):
-                continue
-            for fn in sorted(os.listdir(bd)):
-                if sid_of_filename(fn) != sid:
+    roots = [os.path.join(agent_dir(), "sessions")]
+    if session_dir and os.path.realpath(session_dir) != os.path.realpath(roots[0]):
+        roots.insert(0, session_dir)
+    for root in roots:
+        try:
+            for bucket in sorted(os.listdir(root)):
+                bd = os.path.join(root, bucket)
+                if not os.path.isdir(bd):
                     continue
-                p = os.path.join(bd, fn)
-                h = read_session_header(p)
-                if h and h.get("id") == sid:
-                    return p
-    except OSError:
-        pass
+                for fn in sorted(os.listdir(bd)):
+                    if sid_of_filename(fn) != sid:
+                        continue
+                    p = os.path.join(bd, fn)
+                    h = read_session_header(p)
+                    if h and h.get("id") == sid:
+                        return p
+        except OSError:
+            pass
     return None
 
 
-def find_latest_session_file(cwd: str) -> str | None:
-    """当前 cwd 桶里 mtime 最新的有效会话文件（原生 findMostRecentSession：
-    .jsonl 按 mtime 降序，第一个 header 可解析者；不做 cwd 过滤——桶本来
-    就是这个 cwd 的）。"""
-    d = bucket_dir_for(cwd)
+def find_latest_session_file(cwd: str, session_dir: str | None = None) -> str | None:
+    """当前 cwd 桶（--session-dir 时该目录顶层）里 mtime 最新的有效会话文件
+    （原生 findMostRecentSession：.jsonl 按 mtime 降序，第一个 header 可解析
+    者；不做 cwd 过滤——桶本来就是这个 cwd 的）。"""
+    d = bucket_dir_for(cwd, session_dir)
     try:
         files = [
             (os.stat(os.path.join(d, fn)).st_mtime, fn)
@@ -372,9 +556,18 @@ def hosting_lock():
         fh.close()
 
 
-def ensure_hosted(sid: str, *, name: str | None = None, cwd: str | None = None) -> dict[str, Any]:
+def ensure_hosted(
+    sid: str,
+    *,
+    name: str | None = None,
+    cwd: str | None = None,
+    session_path: str | None = None,
+    session_dir: str | None = None,
+    pi_args: "list[str] | None | object" = _UNSET,
+) -> dict[str, Any]:
     """让 sid 处于「后台托管、socket 可连」状态，返回（活的）entry：
-      - 在册且活着 → 原样返回（绝不对同一 sid 起第二个进程）
+      - 在册且活着 → 原样返回（绝不对同一 sid 起第二个进程）；本次带来的
+        pi_args（组合形状的 --model/-e/…）对活会话不生效，打一句 stderr 提示
       - 在册但已停 / live 标记但 socket 已死 → 唤醒路径（cmd_wake 顺序：
         kill 旧 broker → 清 socket 与 stopped 标记 → 同 sid 重开，
         会话文件全量重载）
@@ -386,23 +579,40 @@ def ensure_hosted(sid: str, *, name: str | None = None, cwd: str | None = None) 
       - 不在册 → adopt：登记 stopped entry（cwd 取会话 header 的 cwd，
         name 取会话名或目录名）后走同一条唤醒路径；会话文件不存在时
         cwd=当前、name=目录名（--session-id X 指定新 id 的原生语义：pi
-        起来后自建会话文件）
+        起来后自建会话文件）；session_path（pi --session <路径> 解析出的
+        文件）优先于按 sid 搜索，并写进 entry 供后续唤醒复用
+    pi_args（第 6 步）：三态——_UNSET（默认，attach / wake 等不关心
+    启动参数的入口）不动 entry 里的存量；list 覆写（本次 spawn 的透传
+    flag）；None 显式清（裸 pi -c：回到无附加参数）。语义＝「piArgs 是该
+    会话当前的启动配置，直到下次 continue/new 改写」：组合形状 spawn 后
+    参数留在 entry（broker 重启 pi 同 argv；后续 pi attach / pibg send
+    唤醒沿用），裸 pi -c 才清。这同时塞住了「continue 的 ensure_hosted
+    刚 spawn 完、attach 的复查 ensure_hosted 又遇 socket 失联重拉」时参数
+    丢失的缝（复查走 _UNSET，沿用 entry 里的存量）。session_dir 写
+    entry.sessionDir（broker 加 --session-dir），并左右本函数的会话文件
+    搜索域。
     前台占用（foreground_pi_pids：同 cwd 有 wrapper 前台直跑的 pi）直接
-    拒绝：双进程写同一会话文件会分叉。"""
+    拒绝：双进程写同一会话文件会分叉。全新 sid（无在册条且无会话文件）
+    跳过检测：没有可冲突的文件，裸 pi 同目录双开本就是原生允许的。"""
     # 占用检测以「目标会话的 cwd」为准：在册取 entry（含已除名——复活
     # 不换 cwd），不在册取会话 header（文件在别的目录时，占着它的前台
-    # pi 也在那个 cwd）
+    # pi 也在那个 cwd）；session_path 指定时从它的 header 取
     reg = bg.load_registry()
     e_pre = next((x for x in reg if x.get("sessionId") == sid), None)
+    protect_cwd: str | None = None
     if e_pre is not None:
-        check_cwd = e_pre.get("cwd") or os.getcwd()
+        protect_cwd = e_pre.get("cwd") or os.getcwd()
+    elif session_path is not None:
+        h = read_session_header(session_path)
+        protect_cwd = ((h or {}).get("cwd") or cwd or os.getcwd()) if h else (cwd or os.getcwd())
     else:
-        p = find_session_file_by_sid(sid, cwd or os.getcwd())
-        h = read_session_header(p) if p else None
-        check_cwd = (h or {}).get("cwd") or cwd or os.getcwd()
-    holders = foreground_pi_pids(check_cwd)
-    if holders:
-        die(f"会话 {sid} 所在目录（{check_cwd}）有前台 pi 进程（pid {' '.join(map(str, holders))}）正开着；先退出它再续（双进程写同一会话文件会分叉）")
+        p = find_session_file_by_sid(sid, cwd or os.getcwd(), session_dir)
+        if p is not None:
+            protect_cwd = (read_session_header(p) or {}).get("cwd") or cwd or os.getcwd()
+    if protect_cwd is not None:
+        holders = foreground_pi_pids(protect_cwd)
+        if holders:
+            die(f"会话 {sid} 所在目录（{protect_cwd}）有前台 pi 进程（pid {' '.join(map(str, holders))}）正开着；先退出它再续（双进程写同一会话文件会分叉）")
     with hosting_lock():
         reg = bg.load_registry()
         e = next((x for x in reg if x.get("sessionId") == sid), None)
@@ -410,9 +620,17 @@ def ensure_hosted(sid: str, *, name: str | None = None, cwd: str | None = None) 
             # 已除名：复活那一条（锁内），不追加——见 docstring
             e = bg.revive_entry(sid) or e
         if e is not None and not e.get("stoppedAt") and probe(e) is not None:
+            if pi_args is not _UNSET and pi_args:
+                print(f"pibg: 会话 {sid} 已在运行，本次附加参数不生效（活会话不重启，模型等以会话内为准）：{' '.join(pi_args)}", file=sys.stderr)
+                bg.update_entry(sid, piArgs=None)  # 消费掉：活会话用不上，不留给后续唤醒
             return e  # 活着：直接 attach，不碰进程
+        if session_dir:
+            sd_abs = os.path.abspath(session_dir)
+            if e is not None:
+                bg.update_entry(sid, sessionDir=sd_abs)
+                e["sessionDir"] = sd_abs
         if e is None:
-            path = find_session_file_by_sid(sid, cwd or os.getcwd())
+            path = session_path if session_path is not None else find_session_file_by_sid(sid, cwd or os.getcwd(), session_dir)
             if path is not None:
                 h = read_session_header(path) or {}
                 e_cwd = h.get("cwd") or cwd or os.getcwd()
@@ -433,26 +651,37 @@ def ensure_hosted(sid: str, *, name: str | None = None, cwd: str | None = None) 
                 "stoppedAt": now,
                 "stoppedReason": "adopted from foreground",
             }
+            if session_path is not None:
+                e["sessionPath"] = os.path.abspath(session_path)
+            if session_dir:
+                e["sessionDir"] = os.path.abspath(session_dir)
             bg.append_entry(e)
+        elif session_path is not None and not e.get("sessionPath"):
+            # 在册但没记路径（这次经 --session <路径> 进来）：补上，唤醒复用
+            bg.update_entry(sid, sessionPath=os.path.abspath(session_path))
+            e["sessionPath"] = os.path.abspath(session_path)
         # 唤醒（cmd_wake 的顺序）：kill 可能抱死 socket 的旧 broker → 清标记
-        # → 同 sid 重开（pi 从会话文件全量重载上下文）
+        # → 同 sid 重开（pi 从会话文件全量重载上下文）；本次 pi_args 只进
+        # 这一次的 spawn，socket 就绪后即清（非粘滞，见 docstring）
         sock_path = e.get("socket") or bg.socket_path_for(sid)
         bg.kill_broker(sid)
         drop_socket_file(sock_path)
         now = bg.now_ms()
-        bg.update_entry(
-            sid,
-            stoppedAt=None,
-            stoppedReason=None,
-            wakedAt=now,
-            lastActivity=now,
-            socket=sock_path,
-            firstPromptAck=None,
-        )
+        fields: dict[str, Any] = {
+            "stoppedAt": None,
+            "stoppedReason": None,
+            "wakedAt": now,
+            "lastActivity": now,
+            "socket": sock_path,
+            "firstPromptAck": None,
+        }
+        if pi_args is not _UNSET:
+            fields["piArgs"] = list(pi_args) if pi_args else None
+        bg.update_entry(sid, **fields)
         e.update(stoppedAt=None, socket=sock_path)
         bg.spawn_broker(e, first_prompt=None)  # 空闲启动：消息走 attach 的初始 prompt
         if not wait_socket_alive(sock_path, 20.0):
-            die(f"托管拉起后 socket 未就绪（{sock_path}）；状态: pibg list")
+            spawn_failed(sid, sock_path, f"socket 未就绪（{sock_path}）")
         reg = bg.load_registry()
         return next((x for x in reg if x.get("sessionId") == sid), None) or e
 
@@ -541,17 +770,29 @@ def cmd_new(rest: list[str]) -> None:
     args, task_words = parse_opts(
         rest,
         ["--name", "--cwd", "--model", "--session-dir", "--parent-sid", "--depth"],
-        flags=["--brief", "--print-sid"],
+        flags=["--brief", "--print-sid", "--attach"],
     )
     brief = "--brief" in args
     print_sid = "--print-sid" in args
-    task = " ".join(task_words).strip()
+    attach = "--attach" in args
+    if attach and print_sid:
+        die("--attach 与 --print-sid 互斥（attach 模式末尾直接 exec attach 客户端，不返回 sid）")
+    # 第 6 步：--attach = wrapper 裸启动的机器模式（组合形状也走这里）。
+    # task_words 此时不是任务词而是 pi 的原始 argv 片段：flag 透传给 spawn
+    # 的 pi（--model/-e/--thinking/未知长 flag…），消息词作 attach 初始
+    # prompt（原生 pi <msgs> 同语义），-n 提出来作登记名（broker 会带 -n）
+    pi_args, frag_messages, ex = parse_pi_fragment(task_words, strip_name=True) if attach else ([], [], {})
+    task = "" if attach else " ".join(task_words).strip()
     my_depth = int(os.environ.get("XBJ_SESSION_DEPTH") or 0)
     if int(cfg["maxDepth"]) > 0 and my_depth >= int(cfg["maxDepth"]):
+        if attach:
+            _die_code(f"已达到嵌套上限（当前深度 {my_depth}，maxDepth={cfg['maxDepth']}）；调整 {bg.config_path()} 的 maxDepth（0 = 不限）", 75)
         die(f"已达到嵌套上限（当前深度 {my_depth}，maxDepth={cfg['maxDepth']}）；调整 {bg.config_path()} 的 maxDepth（0 = 不限）")
-    name = (args.get("--name") or default_name(task)).strip() or "pi"
+    name = ((ex.get("name") if attach else None) or args.get("--name") or default_name(task)).strip() or "pi"
     cwd = os.path.abspath(args.get("--cwd") or os.getcwd())
     if not os.path.isdir(cwd):
+        if attach:
+            _die_code(f"cwd 不存在: {cwd}", 75)
         die(f"cwd 不存在: {cwd}")
     sid = "pibg-" + time.strftime("%m%d%H%M%S") + "-" + slugify(name) + "-" + os.urandom(2).hex()
     now = bg.now_ms()
@@ -569,13 +810,15 @@ def cmd_new(rest: list[str]) -> None:
         entry["model"] = args["--model"]
     if args.get("--session-dir"):
         entry["sessionDir"] = os.path.abspath(args["--session-dir"])
+    if pi_args:
+        entry["piArgs"] = pi_args
     parent = args.get("--parent-sid") or os.environ.get("XBJ_SESSION_SESSION_ID") or ""
     if parent:
         entry["parentSid"] = parent
 
     bg.append_entry(entry)  # locked append: a concurrent reconcile can't drop the new session
-    bg.spawn_broker(entry, first_prompt=task or None)
-    if print_sid:  # machine mode (pi wrapper): only the sid on stdout, errors on stderr
+    bg.spawn_broker(entry, first_prompt=(task or None) if not attach else None)
+    if print_sid:  # machine mode (pi wrapper, 第 5 步及以前的形态): only the sid on stdout, errors on stderr
         try:
             if task:
                 ack = wait_first_ack(sid, timeout=60.0)
@@ -589,6 +832,15 @@ def cmd_new(rest: list[str]) -> None:
             bg.update_entry(sid, stoppedAt=bg.now_ms(), stoppedReason=f"new failed: {ex}")
             die(f"broker 已拉起但未就绪（{ex}）")
         print(sid)
+        return
+
+    if attach:  # machine mode (pi wrapper, 第 6 步): 静默 spawn + attach 一体
+        try:
+            wait_ready(entry, timeout=30.0)
+        except (TimeoutError, ConnectionError) as ex:
+            spawn_failed(sid, entry["socket"], f"new 未就绪: {ex}")
+        # piArgs 留在 entry（该会话的启动配置，后续唤醒沿用；裸 pi -c 才清）
+        cmd_attach([sid, *frag_messages])
         return
 
     if task:
@@ -1023,15 +1275,16 @@ def _node_bin() -> str:
     return node
 
 
-def resume_rows(cwd: str) -> list[dict[str, Any]]:
-    """当前 cwd 桶的会话行（resume 选择器的数据源）：.jsonl 按 mtime 降序 +
+def resume_rows(cwd: str, session_dir: str | None = None) -> list[dict[str, Any]]:
+    """当前 cwd 桶（--session-dir 时该目录顶层）的会话行（resume 选择器的
+    数据源）：.jsonl 按 mtime 降序 +
     header 校验（原生 SessionManager.list 的 current-folder 同规则，不过滤
     header.cwd——桶本身就是这个 cwd 的）。托管状态三态：live（在册且探活
     应答）/ stopped（在册已停，或 live 标记但 socket 已死——等价已停，
     ensure_hosted 会唤醒）/ none（不在册：前台会话或从未托管，ensure_hosted
     会收编）。会话名取 -n/--name 写进文件头的 session_info（无则用 sid）。
     上限 200 条（选择器一屏用不了更多；防 argv/env 超限）。"""
-    d = bucket_dir_for(cwd)
+    d = bucket_dir_for(cwd, session_dir)
     reg = bg.load_registry()
     by_sid = {e.get("sessionId"): e for e in reg if e.get("sessionId") and not e.get("closedAt")}
     try:
@@ -1072,12 +1325,16 @@ def resume_rows(cwd: str) -> list[dict[str, Any]]:
 def cmd_resume(rest: list[str]) -> None:
     """pi -r / --resume 的托管续会话：全屏选择器（resume-view.mjs）列出当前
     cwd 的会话（含托管状态），选中 → ensure_hosted → attach（pi -c 同款语义；
-    剩余词作初始消息，同原生 pi -r <msgs>）。非 tty 退化为文本列表。桶空 =
-    空列表（原生 -r 不新建会话；开新走裸 pi / pi -c）。选择器退出（q/Esc/
-    Ctrl+C）= 原生的「No session selected」，安静退出 0。"""
+    pi-args 片段同 continue——flag 透传、消息作初始 prompt）。非 tty 退化为
+    文本列表。桶空 = 空列表（原生 -r 不新建会话；开新走裸 pi / pi -c）。
+    选择器退出（q/Esc/Ctrl+C）= 原生的「No session selected」，安静退出 0。"""
     _args, words = parse_opts(rest, [], flags=[])
+    pi_args, messages, ex = parse_pi_fragment(words)
+    session_dir = ex.get("session_dir")
+    if ex.get("sid") or ex.get("session"):
+        die("resume 的片段里不该有 --session-id / --session（原生会报冲突）；选会话是选择器的事")
     cwd = os.getcwd()
-    rows = resume_rows(cwd)
+    rows = resume_rows(cwd, session_dir)
     tag = {"live": "● 运行中", "stopped": "○ 已停", "none": "· 不在册"}
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         if not rows:
@@ -1121,21 +1378,30 @@ def cmd_resume(rest: list[str]) -> None:
             os.unlink(out_path)
     if p.returncode != 0 or not sid:
         return  # 未选：安静退出（原生同款）
-    e = ensure_hosted(sid, cwd=cwd)
-    # attach 自己会再 ensure 一次（活的会话 = 毫秒级 probe）；words 作初始消息
-    cmd_attach([e["sessionId"], *words])
+    e = ensure_hosted(sid, cwd=cwd, session_dir=session_dir, pi_args=pi_args or None)
+    # attach 自己会再 ensure 一次（活的会话 = 毫秒级 probe）；messages 作初始消息
+    cmd_attach([e["sessionId"], *messages])
 
 
 def cmd_continue(rest: list[str]) -> None:
     """pi -c / --session-id 的托管续会话：解析目标 sid → ensure_hosted →
-    attach（剩余词作为初始消息）。无 --sid 时取当前 cwd 最新会话（原生
-    findMostRecentSession 同规则）；桶里没有会话 = 原生 continueRecent 的
-    空桶新建——新造 sid 后走同一条托管路径（ensure_hosted 的不在册分支）。"""
+    attach。无 --sid 时取当前 cwd 最新会话（原生 findMostRecentSession 同
+    规则；--session-dir 时改在该目录顶层找）；桶里没有会话 = 原生
+    continueRecent 的空桶新建——新造 sid 后走同一条托管路径（ensure_hosted
+    的不在册分支）。`--` 后是 pi 的原始 argv 片段（第 6 步，组合形状）：
+    flag（--model/-e/--thinking/未知长 flag…）透传给 spawn 的 pi，消息词
+    作初始 prompt，选择器 flag（-c/-r/--session-id/--session）吃掉。"""
     args, words = parse_opts(rest, ["--sid"], flags=[])
-    sid = (args.get("--sid") or "").strip()
+    pi_args, messages, ex = parse_pi_fragment(words)
+    if ex.get("session"):
+        die("continue 的片段里不该有 --session（那是 pibg session 的目标）；原生优先级里 --session 高于 -c，请改用 pi --session <目标>")
+    sid = (args.get("--sid") or ex.get("sid") or "").strip()
+    if sid and not VALID_SID_RE.match(sid):
+        die(f"无效会话 id '{sid}'（原生规则：字母数字开头结尾，中间可含 - _ .）")
+    session_dir = ex.get("session_dir")
     cwd = os.getcwd()
     if not sid:
-        latest = find_latest_session_file(cwd)
+        latest = find_latest_session_file(cwd, session_dir)
         if latest is not None:
             h = read_session_header(latest) or {}
             sid = str(h.get("id") or "") or str(sid_of_filename(os.path.basename(latest)) or "")
@@ -1143,10 +1409,103 @@ def cmd_continue(rest: list[str]) -> None:
             # 当前 cwd 没有任何会话：等价裸 pi（新开），sid 形状同 pibg new
             name = os.path.basename(cwd.rstrip("/")) or "pi"
             sid = "pibg-" + time.strftime("%m%d%H%M%S") + "-" + slugify(name) + "-" + os.urandom(2).hex()
-    e = ensure_hosted(sid, cwd=cwd)
+    e = ensure_hosted(sid, cwd=cwd, session_dir=session_dir, pi_args=pi_args or None)
     # attach 自己会再 ensure 一次（活的会话 = 一次毫秒级 probe），保证进入前
     # 一定活着；消息作为初始 prompt（原生 pi -c <msgs> 的 initialMessages 语义）
-    cmd_attach([e["sessionId"], *words])
+    cmd_attach([e["sessionId"], *messages])
+
+
+def resolve_session_target(arg: str, cwd: str, session_dir: str | None = None) -> tuple[str | None, str]:
+    """pi --session <path|id> 的目标解析（原生 resolveSessionPath 的本地子集
+    + 全局収编偏离）：含 / \ 或 .jsonl 结尾 → 路径，绝对化后须存在且有
+    有效 header；否则当前桶（--session-dir 时该目录顶层）精确 id → 前缀
+    id（mtime 降序，同原生 list）；再全局（全部桶）精确 → 前缀。返回
+    (path, scope)，scope ∈ path/local/global；找不到 (None, "")。
+    有意偏离：原生对 global 命中会交互确认「fork 到当前目录」，托管版
+    直接在原目录续（收编语义，同 --session-id 跨目录的处理，README 已知
+    边界有记）。"""
+    if "/" in arg or "\\" in arg or arg.endswith(".jsonl"):
+        p = os.path.abspath(arg)
+        return (p, "path") if read_session_header(p) is not None else (None, "")
+    d = bucket_dir_for(cwd, session_dir)
+    exact = prefix = None
+    try:
+        files = [(os.stat(os.path.join(d, fn)).st_mtime, fn) for fn in os.listdir(d) if fn.endswith(".jsonl")]
+    except OSError:
+        files = []
+    for _mtime, fn in sorted(files, reverse=True):
+        p = os.path.join(d, fn)
+        h = read_session_header(p)
+        if h is None:
+            continue
+        hid = str(h.get("id") or "")
+        if not hid:
+            continue
+        if hid == arg:
+            exact = p
+            break
+        if prefix is None and hid.startswith(arg):
+            prefix = p
+    if exact is not None:
+        return exact, "local"
+    if prefix is not None:
+        return prefix, "local"
+    # 全局（跨项目）：全部桶 + --session-dir 顶层，mtime 降序，精确优先
+    roots = [os.path.join(agent_dir(), "sessions")]
+    if session_dir:
+        roots.insert(0, session_dir)
+    cands: list[tuple[float, str, str]] = []  # (mtime, path, id)
+    for root in roots:
+        try:
+            for bucket in os.listdir(root):
+                bd = os.path.join(root, bucket)
+                if not os.path.isdir(bd):
+                    continue
+                for fn in os.listdir(bd):
+                    if not fn.endswith(".jsonl"):
+                        continue
+                    p = os.path.join(bd, fn)
+                    h = read_session_header(p)
+                    if h is None:
+                        continue
+                    hid = str(h.get("id") or "")
+                    if hid:
+                        cands.append((os.stat(p).st_mtime, p, hid))
+        except OSError:
+            continue
+    for _mt, p, hid in sorted(cands, reverse=True):
+        if hid == arg:
+            return p, "global"
+    for _mt, p, hid in sorted(cands, reverse=True):
+        if hid.startswith(arg):
+            return p, "global"
+    return None, ""
+
+
+def cmd_session(rest: list[str]) -> None:
+    """pi --session <path|id> 的托管版（第 6 步收编）：解析目标（路径 / 精确
+    id / 前缀 id，当前桶→全局）→ ensure_hosted（sessionPath 指定路径：
+    broker 用 --session <path> 而非 --session-id）→ attach；pi-args 片段
+    同 continue。全局命中 = 跨项目会话：直接在原目录续（有意偏离，不 fork）。"""
+    _args, words = parse_opts(rest, [], flags=[])
+    pi_args, messages, ex = parse_pi_fragment(words)
+    arg = ex.get("session")
+    if not arg:
+        die("session 需要目标（pi --session <path|id> 的值）；直用形状：pibg session -- --session <path|id> [pi-args…]")
+    if ex.get("sid"):
+        die("片段里同时有 --session 与 --session-id（原生会报冲突）；只留一个")
+    cwd = os.getcwd()
+    path, scope = resolve_session_target(arg, cwd, ex.get("session_dir"))
+    if path is None:
+        die(f"No session found matching '{arg}'")
+    h = read_session_header(path) or {}
+    sid = str(h.get("id") or "") or str(sid_of_filename(os.path.basename(path)) or "")
+    if not sid:
+        die(f"会话文件 {path} 无有效 session id")
+    if scope == "global":
+        print(f"pibg: 跨项目会话（原生会问是否 fork 到当前目录；托管版直接在原目录续，有意偏离——README 已知边界）", file=sys.stderr)
+    e = ensure_hosted(sid, cwd=cwd, session_path=path, session_dir=ex.get("session_dir"), pi_args=pi_args or None)
+    cmd_attach([e["sessionId"], *messages])
 
 
 def cmd_adopt(rest: list[str]) -> None:
@@ -1247,6 +1606,8 @@ def main() -> None:
         cmd_continue(rest)
     elif cmd == "resume":
         cmd_resume(rest)
+    elif cmd == "session":
+        cmd_session(rest)
     elif cmd == "adopt":
         cmd_adopt(rest)
     elif cmd == "agents":
@@ -1254,7 +1615,7 @@ def main() -> None:
     elif cmd == "wake":
         cmd_wake(rest)
     else:
-        die(f"未知命令 {cmd}（send / list / stop / rename / new / attach / continue / resume / adopt / agents / wake）")
+        die("未知命令 {cmd}（send / list / stop / rename / new / attach / continue / resume / session / adopt / agents / wake）".replace("{cmd}", cmd))
 
 
 if __name__ == "__main__":

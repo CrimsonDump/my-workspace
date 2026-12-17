@@ -62,6 +62,13 @@
   不在册但存在会话文件的目标按 sid 收编）。会话文件定位精确复刻原生
   session-manager：cwd 转义桶名（`/\:`→`-`、点号下划线原样、两端
   `--`）、mtime 降序 + header 校验、header.id 精确匹配 + 全局文件名兜底。
+  第 6 步：`continue`/`resume`/新命令 **`session [--] --session <path|id>`**
+  （`pi --session` 的托管版）的 `--` 之后一律是 pi 的原始 argv 片段
+  （`parse_pi_fragment`，规则逐条对着本机 dist/cli/args.js 抄）：转发型
+  flag（--model/-e/--thinking/--session-dir/未知长 flag（扩展 flag，
+  如 --plan）…）→ entry.piArgs 由 broker 拼进 spawn 的 pi 的 argv；消息
+  词 → attach 初始 prompt；选择器 flag 吃掉；`new` 加 **`--attach`**
+  （wrapper 裸起机器模式：spawn+attach 一体、静默、失败以 75 退出）
 - `pi/xbj-session/attach-client.mjs` — **完全体 attach 客户端**（第 3 步，
   Node ESM）：宿主 SDK 以绝对路径 import（`XBJ_SESSION_PI_SDK` 可覆盖），
   `new InteractiveMode(RemoteRuntime)` 复用全部原生 TUI。分四层：本地真
@@ -75,23 +82,31 @@
   plan 文档 §一.7；`/export jsonl` 第 4 步改为客户端实现（内存
   sessionManager 走宿主同一段序列化代码，导出与原生字节同构）。
 - `pi/xbj-session/pi-wrapper` — `~/.local/bin/pi` 启动器（第 4 步定型，
-  第 5 步补续会话）：裸交互 `pi [消息]`（stdin/stdout 均为 tty）=
-  `pibg new --print-sid` 拉 broker 会话（名字默认 cwd 目录名）+
-  `pibg attach` 接管终端，消息依次作初始 prompt；拉起失败回退前台直跑。
-  **交互续会话（第 5 步）也托管**：纯形状 `pi -c`/`pi --session-id X`
-  [+消息]（tty 下、无其他 flag）→ `pibg continue`（`-c` 解析当前 cwd
-  最新会话，规则与原生 findMostRecentSession 一致：cwd 桶 mtime 最新的
-  有效 header；桶空 = 新开）→ 托管 → attach，消息作初始 prompt；纯形状
-  `pi -r`/`--resume`（r-fix）→ `pibg resume`：全屏选择器（`resume-view.mjs`）
-  列当前 cwd 桶的会话（mtime 降序，同原生 current-folder 规则），托管三态
-  标注（● 运行中 / ○ 已停 / · 不在册），选中 → ensure_hosted → attach
-  （pi -c 同款语义）；剩余词作初始消息；非 tty 退化为文本列表；空桶 =
-  空列表（原生 -r 不新建会话）。透传：子命令、非交互 flag
-  （-p/--print/--mode/...）、组合形状（`-c/-r/--session-id` 与其他
-  `--` 前的 dash 参数同现 = 交原生处理 flag/报错）、托管会话内再起 pi、
-  非 tty（管道 = print 模式）、`--` 之前任何 `-` 开头参数。逃生口
-  `XBJ_SESSION=0`（现名）/`PI_BG=0`（旧名兼容）。`--session <id|path>`
-  仍透传（可跨项目 + fork 交互提示，v1 不托管，见已知边界）。
+  第 5 步补续会话，第 6 步组合形状）：裸交互 `pi [消息/flag]`
+  （stdin/stdout 均为 tty）= `pibg new --attach` 拉 broker 会话（名字默认
+  cwd 目录名，`-n` 可覆盖）+ attach 接管终端；**交互续会话也托管**：
+  `pi -c`/`--session-id X`（含 `--session-id=` 便利形式）→ `pibg continue`
+  （`-c` 解析当前 cwd 最新会话，规则与原生 findMostRecentSession 一致：
+  cwd 桶 mtime 最新的有效 header；桶空 = 新开）；`pi -r`/`--resume`
+  （r-fix）→ `pibg resume`：全屏选择器（`resume-view.mjs`）列当前 cwd 桶
+  的会话（mtime 降序，同原生 current-folder 规则），托管三态标注
+  （● 运行中 / ○ 已停 / · 不在册），选中 → ensure_hosted → attach；
+  `pi --session <path|id>`（第 6 步收编）→ `pibg session`：路径 / 精确 /
+  前缀 id 解析（当前桶→全局），broker 用 `--session <path>` 开文件
+  （桶外路径也行）。**组合形状（第 6 步）不再透传**：选择器与转发型
+  flag 混用（`pi -c --model x`）、带 flag 的裸起（`pi --model x`）都走
+  托管——wrapper 只做标量分类（classify 子 shell：透传类 flag 有没有 +
+  选择器是哪族，值吞噬规则同 args.js：已知值 flag 无条件吞下一 token，
+  未知长 flag 仅当下一 token 不以 -/@ 开头才吞），原始 argv 原样放进
+  `--` 之后的片段交 pibg 拆。透传：子命令、非交互/秘密/换根基 flag
+  （-p/--print/--mode/--fork/--export/--api-key/--no-session/
+  --list-models/-h/-v/--agent-dir，任意位置出现都算）、选择器冲突
+  （--session-id 与 -c/-r/--session 同现，原生直接报错）、未知短选项
+  （原生报 Unknown option）、托管会话内再起 pi、非 tty（管道 = print
+  模式）；pibg 以 75 退出（托管 spawn 失败：pi 拒了 flag/模型）→ 拿原始
+  参数回退前台直跑让原生报真错，其他非零码不回退（前台占用拒绝等场景
+  回退 = 对同一会话文件双开）。逃生口 `XBJ_SESSION=0`（现名）/
+  `PI_BG=0`（旧名兼容）。
 - `pi/xbj-session/pi-bgd` — 中央协调器（cron 保活，flock 单例）：
   `watch` 常驻轮询（周期 = config 的 checkIntervalMinutes，下限 30s）、
   `reconcile` 单轮、`status` 概况。核心全在 bg_broker.reconcile_registry。
@@ -238,6 +253,37 @@ install.sh 的 xbj-session 段落：config 模板首装写入；`pibg` **软链*
   `pibg adopt`→`pibg send` 唤醒→attach（第二会话历史完整）；
   重复 adopt 幂等；`pi -r` 透传选择器 + 退出指路。证据目录 `/tmp/xbjs-t5/`，
   逐项结果见 `pi/docs/xbj-session-step5-report.md`。
+- 第 6 步（2026-12-17 晚，组合形状）：T1 路由矩阵 51 项（fake pibg +
+  fake 真pi：纯/组合形状、`--` 语义、透传白名单、逃生口/托管内/非 tty、
+  75 回退协议含「回退拿原始 argv 而非 pibg argv」）+ T2 转发链路 18 项
+  （真 pibg + fake broker-pi（最小 RPC 应答）+ fake attach：piArgs 端到端、
+  --session 路径/前缀/桶外/跨项目、--session-dir、活会话提示与不重启、
+  spawn 失败 75+日志尾、blocked flag、裸唤醒非粘滞）+ E2E 真 pi 恰 1 条
+  LLM（`pi -c --model 默认模型 "只回复两个字"`：broker spawn argv 含
+  --model、会话文件 assistant provider/model=默认、回复渲染可见）；
+  真实 registry 只验 sid 集合（本测试自己就活在真实托管会话里，
+  lastActivity 会自然刷新 md5；并发真实会话不算污染）。证据目录
+  `/tmp/xbjs-t7/`（drive.py 71/71、e2e.py、fakebin/、fakepi-broker.py、
+  fake-attach.mjs）。
+
+## 组合形状与 flag 转发（第 6 步，2026-12-17 晚）
+
+用户口径：**所有交互 pi 会话默认后台可 attach**——组合形状（续会话参数
+与其他 flag 混用）与带 flag 的裸起不再透传成前台会话。flag 面从本机
+pi 的 `dist/cli/args.js`（parseArgs，2026-12-17 版）逐条核对，分四类：
+
+| 类 | flag | 处置 |
+|---|---|---|
+| 选择器 | `-c`/`--continue`、`-r`/`--resume`、`--session-id X`（含 wrapper 便利的 `--session-id=X`）、`--session <path\|id>` | 托管路由：continue / resume / session；优先级同原生 createSessionManager（`--session` > `-r` > `-c` > `--session-id`） |
+| 转发型 | `--model`、`--provider`、`--thinking`、`-n`/`--name`、`--models`、`--session-dir`、`--system-prompt`、`--append-system-prompt`、`--tools`/`-t`、`--exclude-tools`/`-xt`、`--no-tools`/`-nt`、`--no-builtin-tools`/`-nbt`、`-e`/`--extension`、`--no-extensions`/`-ne`、`--no-mcp`、`--skill`、`--no-skills`/`-ns`、`--prompt-template`、`--no-prompt-templates`/`-np`、`--theme`、`--no-themes`、`--no-context-files`/`-nc`、`--verbose`、`-a`/`--approve`、`--no-approve`/`-na`、`--offline`、`--use-theme`、`--tui-mode`、未知长 flag（扩展 flag，如 `--plan`） | 经 `entry.piArgs` 透传给 broker spawn 的 pi（`--session-dir`/`-n` 在 new 路径提为登记字段）；值吞噬规则复刻 args.js（已知值 flag 无条件吞下一 token；未知长 flag 仅当下一 token 不以 `-`/`@` 开头才吞；值缺失 → 原生同款 unknown-flag 晚报错 → wrapper 75 回退） |
+| 透传类 | `-p`/`--print`、`--mode`（含 = 形式）、`--fork`、`--export`、`--no-session`、`--api-key`、`--list-models`、`-h`/`--help`、`-v`/`--version`、`--agent-dir`、未知短选项、子命令 | 整条透传原生（见下边界条目的逐项口径） |
+| 冲突 | `--session-id` 与 `-c`/`-r`/`--session` 同现 | 透传让原生报错（validateSessionIdFlags） |
+
+**piArgs 语义**＝该会话当前的启动配置：组合形状 spawn 时写入 entry，
+broker 重启 pi 用同一 argv、后续 `pi attach` / `pibg send` 唤醒沿用；
+下一次**裸** `pi -c` 显式清空；活会话收到附加参数不重启，打 stderr 提示
+并把参数消费掉（模型/思考级实际经首轮回复写进会话文件，后续唤醒从文件
+恢复，与原生「每次调用只带自己的 flag」等价）。
 
 ## 已知边界（后续步骤处理）
 
@@ -246,10 +292,31 @@ install.sh 的 xbj-session 段落：config 模板首装写入；`pibg` **软链*
   自家选择器（`resume-view.mjs`）列 cwd 桶会话 + 托管三态，选中经
   ensure_hosted 托管 attach。原生选择器的 All 范围（全机 sessions）、改名 /
   删除等能力不在其中（做减法：恢复场景用 pi agents / pibg 覆盖）；组合
-  形状（`pi -r -m x`）仍透传原生。
-- **`pi --session <id|path>` 透传（v1 取舍）**：原生语义可跨项目（global
-  匹配 + fork 交互确认），形状最杂；v1 透传，需要续会用 `pi -c`（同 cwd）
-  或 `pibg adopt <sid>` + `pi agents`。
+  形状（`pi -r --model x`）第 6 步起同 continue 一样托管（flag 经
+  entry.piArgs 转发）。
+- **`pi --session <id|path>`（第 6 步已收编，残留偏离见下）**：路径 /
+  精确 / 前缀 id 解析复刻原生 resolveSessionPath 的本地子集；**跨项目
+  （global）命中的口径与原生不同**——原生会交互确认「fork 到当前目录」，
+  托管版直接在原目录续（収编语义，同 --session-id 跨目录处理），打一行
+  stderr 提示；原生 global 匹配顺序未逐字复刻（listAll 排序），取全部
+  桶按 mtime 降序、精确优先于前缀。
+- **透传类 flag 的逐项口径（第 6 步定，都有出处）**：
+  `--no-session`＝临时会话——原生在 createSessionManager 的 inMemory
+  分支会**静默丢掉 -c/-r**（续会话语义自相矛盾），托管它得先造「无持久
+  化会话」的 broker 语义，v1 透传保持原生行为（用户明确要了不落盘，
+  与「默认后台可 attach」的诉求不同向）；`--api-key`＝秘密——piArgs 会
+  落 registry.json（spawn 前落盘）和 broker 日志的 argv 回显，pibg 侧
+  也直接拒（直用也不行），凭环境变量走；`--agent-dir`＝换
+  settings/auth/sessions 根基，registry 跟不上；未知短选项（如 `-m`，
+  **pi 没有 -m**，原生报 Unknown option）＝本来也起不了会话。这些形状
+  透传后要么非交互、要么原生报错，不再构成「前台会话洞」。
+- **活会话收到附加参数不生效**：托管会话活着时 `pi -c --model x` 打
+  stderr 提示后照常 attach（原生无「活会话」概念，此场景无原生对照）；
+  想换模型在 TUI 里 Ctrl+P 或重开。
+- **wrapper 裸起路径的 flag 语义变化（第 6 步，有意）**：第 4 步的
+  「`--` 前任何 dash 参数 → 透传」放宽为「透传类/未知短选项才透传」，
+  转发型 flag 与未知长 flag（扩展 flag）改为托管 + 转发；错误 UX 由
+  75 回退兜底（原生同款报错）。对 12-17 15:49 起的新会话生效。
 - **前台占用检测的覆盖面**：只识别「经 wrapper 前台直跑」的 pi
   （XBJ_SESSION_FG=1）；裸 `node cli.js` / `pi.fg-legacy` 直起的无标记，
   检测不到（pi 设 process.title 后 cmdline 不可见、无常驻会话文件 fd，

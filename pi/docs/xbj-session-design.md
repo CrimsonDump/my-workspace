@@ -112,15 +112,17 @@
   clients 感知 idle、孤儿 socket 清扫、append_entry）+ `index.ts`（四工具，
   exec pibg；send_msg 带 waitReply）+ README
 - `pi/xbj-session/`：`pibg`（socket 版 CLI；attach 带初始消息 + 环境注入、
-  send 带 --wait、new 带 --print-sid；第 5 步加 continue / adopt /
+  send 带 --wait、new 带 --print-sid/--attach；第 5 步加 continue / adopt /
   ensure_hosted 三态托管 + hosting.lock + 前台占用检测，attach / wake 自动
-  唤醒；r-fix 加 resume = pi -r 的托管选择器后端：resume_rows 三态行 →
-  resume-view → ensure_hosted → attach）、`resume-view.mjs`（r-fix：pi -r
-  的全屏选择器，纯 UI，选中经临时文件回 pibg）、`attach-client.mjs`（完全体 TUI 客户端；--message 初始消息、
+  唤醒；r-fix 加 resume = pi -r 的托管选择器后端；第 6 步加 parse_pi_fragment
+  片段解析 + session 命令 + piArgs/sessionPath 转发 + 75 退出协议）、
+  `resume-view.mjs`（r-fix：pi -r 的
+  全屏选择器，纯 UI，选中经临时文件回 pibg）、`attach-client.mjs`（完全体 TUI 客户端；--message 初始消息、
   /export jsonl 客户端实现）、`pi-bgd`（中央协调器：watch/reconcile/
   status）、`pi-wrapper`（第 4 步裸交互默认托管 + 透传白名单 + 逃生口；
   第 5 步补 -c/--continue/--session-id 纯形状托管续会、-r 退出指路、
-  real_pi 注入 XBJ_SESSION_FG=1）、`config.template.json`
+  real_pi 注入 XBJ_SESSION_FG=1；第 6 步 classify 标量分类 + 组合形状/
+  带 flag 裸起托管 + --session 收编 + 75 回退）、`config.template.json`
 - `pi/extensions/zpi/`：归档（README 横幅 + `index.ts.retired`）；
   `~/.pi/agent/zpi/` 运行时目录（旧 registry、place.lock）留在仓外不动——
   zcc 还共用 place.lock
@@ -178,6 +180,64 @@
   8/8、T3 真会话文件端到端 7/7（选择 → ensure_hosted → attach 历史可见、
   registry live、会话文件无分叉）；真实 ~/.pi/agent/xbj-session 全程未动
   （隔离目录零污染，registry md5 前后一致）
+
+## 第 6 步：组合形状也走托管（2026-12-17 晚，本会话）
+
+用户口径：所有交互 pi 会话默认后台可 attach。第 5 步后残余的前台会话洞
+= 组合形状（`pi -c --model x`、`pi -r --foo`——续会话参数与其他 flag
+混用）与带 flag 的裸起（`pi --model x`），此前一律透传原生。
+
+- **flag 面逐条核对**（本机 `dist/cli/args.js` parseArgs + main.js 的
+  createSessionManager / resolveSessionPath / applyAgentDirArg，非记忆），
+  分四类：选择器（-c/-r/--session-id/--session，优先级同原生
+  `--session > -r > -c > --session-id`，--session-id 与其余同现 = 原生
+  报错 → 透传）；转发型（--model/--provider/--thinking/-n/--models/
+  --session-dir/工具与扩展开关/-e/--skill/--theme/…/未知长 flag（扩展
+  flag，如 --plan））经 entry.piArgs 透传给 broker spawn 的 pi；透传类
+  （-p/--print/--mode/--fork/--export/--no-session/--api-key/
+  --list-models/-h/-v/--agent-dir/未知短选项——**pi 没有 -m 短选项**，
+  `pi -c -m x` 原生报 Unknown option，不构成会话）整条交原生；冲突组合
+  透传让原生报。逐项口径与出处见 extensions/xbj-session/README.md
+  「组合形状与 flag 转发」节。
+- **`--session <path|id>` 收编**（r-fix 报过的透传残余）：新命令
+  `pibg session [--] --session <p|i>`，resolveSessionTarget 复刻原生
+  resolveSessionPath 本地子集（路径样→绝对路径；精确 id→前缀 id；当前
+  桶→全局），broker 用 `--session <path>` 开文件（entry.sessionPath，
+  桶外路径 / 跨项目都能开）；跨项目命中**有意偏离**原生：不问「fork 到
+  当前目录」，直接原目录续（収编语义，同第 5 步 --session-id 跨目录），
+  打 stderr 提示。
+- **wrapper 重构**：classify 子 shell 只产标量（透传类有无 + 选择器字母
+  串；值吞噬规则同 args.js——已知值 flag 无条件吞下一 token，`pi --model
+  -c` 里 -c 是值不是选择器；未知长 flag 仅当下一 token 不以 -/@ 开头才
+  吞；`--` 后停止扫描），原始 argv 原样放进 `--` 之后的片段交 pibg 拆
+  （单一张 flag 表在 pibg 的 parse_pi_fragment，shell 侧不复制解析）；
+  分派 = session/resume/continue/new --attach；**75 回退协议**：pibg
+  spawn 失败（pi 拒了 flag/模型）以 75 退出并带 broker 日志尾，wrapper
+  拿**原始 argv**（不是 pibg argv——首版就在这栽过）回退前台直跑让原生
+  报真错；其他非零码不回退（前台占用拒绝等场景回退 = 双开）。
+- **pibg**：`continue`/`resume`/`session`/`new --attach` 四入口统一吃
+  `--` 后的 pi argv 片段（parse_pi_fragment：转发型 flag→piArgs、消息
+  词→attach 初始 prompt、选择器吃掉、blocked flag 拒绝——`--api-key`
+  是秘密，会落 registry 和 broker 日志）；`ensure_hosted` 加
+  sessionPath/sessionDir/pi_args，piArgs 三态语义（_UNSET 不动 /
+  list 覆写 / None 清）＝「该会话当前的启动配置」：spawn 写入、broker
+  重启 pi 同 argv、attach/wake 唤醒沿用、裸 pi -c 显式清；活会话收到
+  附加参数不重启打提示并消费。**前台占用检测改为「有会话文件/在册才
+  查」**：全新 sid（空桶 pi -c 新开、pibg new）跳过——没有可冲突的
+  文件，同目录双开是原生允许的（旧版对空桶 -c 会误拒）。spawn 失败
+  统一 spawn_failed：杀干净、标停、日志尾、exit 75。
+- **broker**：pi_cmd 支持 entry.sessionPath（`--session <path>`）与
+  entry.piArgs（append 到 argv；--api-key 已在 pibg 拦下，日志回显安全）。
+- **测试**（`/tmp/xbjs-t7/`，零污染 + 真 LLM 恰 1 条）：T1 路由矩阵 51
+  项（fake pibg + fake 真pi：分类/`--`/透传/逃生口/非 tty/75 回退），
+  T2 转发链路 18 项（真 pibg + 会应答最小 RPC 的 fake broker-pi——
+  broker 是纯管道，get_state 由 pi 回答，哑 fake 会被探活判死（首版
+  事故）+ fake attach），E2E 真 pi 1 条「只回复两个字」
+  （`pi -c --model 默认模型`：spawn argv、会话文件 model、回复渲染
+  全验）。真实 registry 判据改为 sid 集合（本会话自己就活在真实托管
+  registry 里，md5 必然漂移；测试期间还撞上一个并发的真实新会话——
+  用户/其它进程在 ~/tmp 裸起 pi，新 wrapper 直接托管，算一次意外的
+  生产验证）。装机 `~/.local/bin/pi` 与仓内 md5 同步（ad3d476d…）。
 
 ## 待办（2026-12-17 第 5 步后交接）
 
