@@ -2,12 +2,12 @@
  * xbj-compact 核心逻辑：不依赖 pi 运行时（只有类型），扩展（index.ts）和离线回放共用这一份。
  *
  * 分工：能用程序做的不交给模型。
- *   - 用户原话：程序逐字附在检查点后面（跨多次压缩累积，有单条与总量上限）
+ *   - 用户原话：程序逐字附在 Summary 后面（跨多次压缩累积，有单条与总量上限）
  *   - 会话文件路径、读过 / 改过的文件清单：程序附上
  *   - 开头的接手须知（先重读改过的文档、否决过的不选回去……）：程序写；这部分职责原来在 compact-guard
  *   - 目标、约束、裁定、进展、检查、下一步、代号：模型写，有字数预算、必有的节、不合格重试一次
  *
- * 写法（Claude Code 的做法）：压缩这一轮就是主对话的下一轮，只是末尾多一条「写检查点」的用户消息。
+ * 写法（Claude Code 的做法）：压缩这一轮就是主对话的下一轮，只是末尾多一条「写 Summary」的用户消息。
  * 系统提示、工具、思考强度和之前的消息跟主对话一个字节都不差，服务端前缀缓存能接上；模型看到的是完整原样的上下文。
  * 发不成就让 pi 默认压缩写正文，须知、原话、清单照样由程序附上（由扩展决定）。
  *
@@ -170,7 +170,7 @@ function escapeVerbatim(t: string): string {
 	return t.split(CLOSE).join("</user-message​>");
 }
 
-/** 拆开上一份检查点：模型写的部分 + 原话（只认本扩展生成的；pi 默认摘要整份当模型部分） */
+/** 拆开上一份 Summary：模型写的部分 + 原话（只认本扩展生成的；pi 默认摘要整份当模型部分） */
 export function splitCheckpoint(summary: string | undefined): {
 	ours: boolean;
 	modelPart: string;
@@ -195,7 +195,7 @@ export function splitCheckpoint(summary: string | undefined): {
 	return { ours: true, modelPart, verbatim, total };
 }
 
-/** 单条截断（只对新收的原话做；上一份检查点带过来的已经截过） */
+/** 单条截断（只对新收的原话做；上一份 Summary 带过来的已经截过） */
 export function capEntry(e: VerbatimEntry, cfg: CompactPromptConfig): VerbatimEntry {
 	return {
 		n: e.n,
@@ -241,7 +241,7 @@ function renderVerbatim(kept: VerbatimEntry[], total: number, carriedFromDefault
 }
 
 // ---------------------------------------------------------------------------
-// 接手须知（检查点开头）
+// 接手须知（Summary 开头）
 // ---------------------------------------------------------------------------
 
 const DOC_EXTS = new Set([".md", ".markdown", ".txt", ".rst", ".adoc", ".org"]);
@@ -258,15 +258,15 @@ export function modifiedDocs(modifiedFiles: string[], cwd: string | undefined): 
 export function handoffNote(docs: string[], fallbackReason?: string): string {
 	const scope =
 		fallbackReason === undefined
-			? "本检查点由压缩前的完整对话写成，后面原样保留的最近消息也已概括在内；压缩之后的新消息如有更新的要求或进展，以新消息为准。"
-			: `本检查点正文由 pi 默认压缩写成（分叉压缩没成：${fallbackReason.replace(/\s+/g, " ").slice(0, 200)}），没看到后面原样保留的最近消息；那些消息和压缩之后的新消息如有更新的要求或进展，以它们为准。`;
+			? "本 Summary 由压缩前的完整对话写成，后面原样保留的最近消息也已概括在内；压缩之后的新消息如有更新的要求或进展，以新消息为准。"
+			: `本 Summary 正文由 pi 默认压缩写成（分叉压缩没成：${fallbackReason.replace(/\s+/g, " ").slice(0, 200)}），没看到后面原样保留的最近消息；那些消息和压缩之后的新消息如有更新的要求或进展，以它们为准。`;
 	const shown = docs.slice(0, MAX_DOCS);
 	const lines = [
 		"接手须知（程序附，不是模型写的）：",
 		`1. ${scope}`,
-		"2. 动手前先重读下面列出的文档，对照本检查点核一遍；冲突时以文件为准，并告诉用户哪里不一致。",
-		"3. 检查点里说「已记 / 已计划 / 已推迟」的，到文件里找到出处再信；找不到就当没记：按原承诺做，或先问用户。",
-		"4. 用户否决过的做法没有保质期，检查点没提也不能选回去；以后面附的用户原话为准。",
+		"2. 动手前先重读下面列出的文档，对照本 Summary 核一遍；冲突时以文件为准，并告诉用户哪里不一致。",
+		"3. Summary 里说「已记 / 已计划 / 已推迟」的，到文件里找到出处再信；找不到就当没记：按原承诺做，或先问用户。",
+		"4. 用户否决过的做法没有保质期，Summary 没提也不能选回去；以后面附的用户原话为准。",
 		"5. 移植 / 重写 / 补改之前，先从源文件（设计稿、原实现）列特征清单逐项对照，不凭记忆重写；验证要覆盖没在改的部分。",
 		"",
 		...(shown.length
@@ -332,7 +332,7 @@ export const FORK_TAG = "<!-- xbj-compact fork -->";
 export interface PromptTemplate {
 	/** 指令正文（{{budget}} 还没换） */
 	body: string;
-	/** 检查点里必须有的标题 */
+	/** Summary 里必须有的标题 */
 	required: string[];
 }
 
@@ -436,7 +436,7 @@ export function prepareRequest(input: CheckpointInput, cfg: CompactPromptConfig)
 // 压缩这一轮 = 主对话的下一轮
 // 记下主对话最近一次请求（before_provider_request）当基准：系统提示、工具、思考强度等会进 prompt 的字段照抄它；
 // 消息由 pi-ai 按当前上下文现拼，前面必须和基准逐条一致，多出来的（最后一次回复、工具结果）按正常格式接上，
-// 末尾再加一条「写检查点」。思路借自 pi-prefix-cache-compaction（MIT，github.com/jagdeepsinghdev/pi-prefix-cache-compaction）。
+// 末尾再加一条「写 Summary」。思路借自 pi-prefix-cache-compaction（MIT，github.com/jagdeepsinghdev/pi-prefix-cache-compaction）。
 // ---------------------------------------------------------------------------
 
 export type WireApi = "openai-completions" | "anthropic-messages";
@@ -630,7 +630,7 @@ export interface ModelReply {
 	usage?: UsageLike;
 	stopReason?: string;
 	errorMessage?: string;
-	/** 回复里的工具调用个数（写检查点时不许调工具） */
+	/** 回复里的工具调用个数（写 Summary 时不许调工具） */
 	toolCalls?: number;
 }
 /** 发一次：主对话请求 + 末尾追加 instruction */
@@ -669,7 +669,7 @@ export async function runCheckpoint(callModel: CallModel, req: PreparedRequest, 
 		lastText = text;
 		const problems = validateModelText(text, cfg, req.required);
 		if (reply.stopReason === "length") problems.push("输出被截断（撞到输出上限）");
-		if ((reply.toolCalls ?? 0) > 0 || reply.stopReason === "toolUse") problems.push("调用了工具（写检查点时不许调工具，只输出文字）");
+		if ((reply.toolCalls ?? 0) > 0 || reply.stopReason === "toolUse") problems.push("调用了工具（写 Summary 时不许调工具，只输出文字）");
 		if (!problems.length) {
 			return {
 				ok: true,
@@ -686,7 +686,7 @@ export async function runCheckpoint(callModel: CallModel, req: PreparedRequest, 
 			};
 		}
 		reason = problems.join("；");
-		user = `${req.user}\n\n上一次输出的问题：${reason}。请按格式重新输出完整的检查点。`;
+		user = `${req.user}\n\n上一次输出的问题：${reason}。请按格式重新输出完整的 Summary。`;
 	}
 	return { ok: false, reason, usage, attempts: 2, lastText };
 }

@@ -34,7 +34,7 @@ install.sh 幂等、可重复运行，做的事：
 | 扩展 | 一句话 |
 |---|---|
 | [`auto-mem.ts`](./pi/extensions/auto-mem.ts) | 跨会话持久记忆：按项目 cwd 分桶的 MEMORY.md 注入 system prompt，`/memory` 开整理会话；设计与运行一周的评估见 [`pi/docs/auto-mem-design.md`](./pi/docs/auto-mem-design.md)。作者本机 2026-12-16 起停用，理由见该文 §12 |
-| [`xbj-compact/`](./pi/extensions/xbj-compact/) | 接管上下文压缩（默认关）：像 Claude Code 一样，压缩这一轮就是主对话的下一轮、末尾多一条写检查点的消息（接得上服务端前缀缓存），发不成就让 pi 默认压缩写正文；用户原话、接手须知（先重读本会话改过的文档、否决过的不选回去）由程序附上，模型只写有篇幅预算的中文检查点；原 `compact-guard` 已并入；压缩指令只在 [`prompt.md`](./pi/extensions/xbj-compact/prompt.md)，改指令只改它；设计与离线回放见 [`pi/docs/xbj-compact-plan.md`](./pi/docs/xbj-compact-plan.md) |
+| [`xbj-compact/`](./pi/extensions/xbj-compact/) | 接管上下文压缩（默认关）：像 Claude Code 一样，压缩这一轮就是主对话的下一轮、末尾多一条写 Summary 的消息（接得上服务端前缀缓存），发不成就让 pi 默认压缩写正文；用户原话、接手须知（先重读本会话改过的文档、否决过的不选回去）由程序附上，模型只写有篇幅预算的中文 Summary；原 `compact-guard` 已并入；压缩指令只在 [`prompt.md`](./pi/extensions/xbj-compact/prompt.md)，改指令只改它；设计与离线回放见 [`pi/docs/xbj-compact-plan.md`](./pi/docs/xbj-compact-plan.md) |
 | [`expand-tool-output.ts`](./pi/extensions/expand-tool-output.ts) | TUI 里把截断的工具输出原地展开到全量 |
 | [`zpi/`](./pi/extensions/zpi/) | 把子 pi 会话编排进专属 zellij 会话：`zpi_open` / `zpi_send` / `zpi_list` / `zpi_close`，idle 自动回收，会话文件保留可恢复 |
 | [`what-model-sees/`](./pi/extensions/what-model-sees/) | `/seen`：站在模型视角查看发出去的一切——system prompt、工具声明、完整对话、原始 wire payload，带 diff |
