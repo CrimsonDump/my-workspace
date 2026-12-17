@@ -239,10 +239,13 @@
   用户/其它进程在 ~/tmp 裸起 pi，新 wrapper 直接托管，算一次意外的
   生产验证）。装机 `~/.local/bin/pi` 与仓内 md5 同步（ad3d476d…）。
 
-## 待办（2026-12-17 第 5 步后交接）
+## 现状与下一步（2026-12-17 全部收敛后交接）
 
-- **切换提速（xbj-fast2 会话在做）**：agents-view ↔ 会话进出数秒级 → 目标 <500ms。方案：attach-client.mjs 重构为可导出 attach(opts)（import.meta.url 守自动 main），agents-view import 后进程内进出（SDK 只加载一次）；← 退出收尾排查多余等待。列表探测已改并行+250ms。worker 被关 pane 中断，会话文件 zpi-xbj-switch-fast-26d6 可恢复。第 5 步实测补充：agents-view spawnSync attach-client 期间自身的 stdin 监听还挂着会抢按键（Enter 后 Ctrl+C 偶发被吞），进程内进出方案顺带解决；attach-client 冷启动（node + SDK + InteractiveMode + 历史重放）偶发 >30s，过早敲键会被吞——与提速同源，一起看。
-- `-r/--resume` 托管化（可选）：等 agents-view 重构后评估「xbj 版选择器 →
-  选中走 ensure_hosted」。→ **r-fix 已做（见上）**。
-- 用户已验收：四工具、attach 完全体、pi agents 选择器（Enter 唤醒已停会话已实现）、← 空编辑器退出。
-- 全部改动仍未提交（含用户自己的 auto-mem 两条）。
+- **已交付**：六步施工 + 三轮修补全部完成并提交（59d82c9 → 91f5954 共 5 个 xbj-session 提交）。所有交互 pi 会话默认后台托管可 attach（纯/组合形状/带 flag 裸起/--session 全收编，透传类口径见 extensions/xbj-session/README「组合形状与 flag 转发」）。/seen 在两条进入路径（pibg attach、pi agents→Enter）均验证可用；Ctrl+X 强停二次确认。等用户冒烟 + push（公开仓，push 前过内容）。
+- **测试纪律**：一切改动以 parity 对拍为准（pi/xbj-session/parity/，fake 模型服务 零额度，三臂 A 原生/B takeover/C agents-view 直构）；真 pi 调用 ≤1-2 条「只回复两个字」，勿断言模型用词。改公共文件后立即 node --check。
+- **派工纪律**：按活并行、不按文件划分（edit 工具天然区域合并）；git worktree 可用（基线已提交）。
+- **用户裁定（勿翻案）**：agent 无关总线化重构（CC adapter 等）先不做；agents view 只显示运行中（已停/失联恢复走 pibg send / pi attach，不进视图）；Ctrl+X 二次确认；maxDepth=3；无斜杠命令。
+- **逃生口**：XBJ_SESSION=0（旧名 PI_BG=0）= 前台直跑；XBJ_SESSION_ATTACH_CLIENT=legacy = 旧影子客户端（仅验证用）。
+- **已知限制 11 条**：pi/docs/xbj-native-attach-plan.md §三（/tree、/import、!cmd 非流式等，含 /seen 捕获数据已修——磁盘加载已实现）。
+- **遗留小项（不阻塞）**：pibg send 唤醒不记 parentSid（被唤醒方 send_msg(parent) 不可用，按名直发可绕）；长会话 get_entries 增量重放；agents-view 首绘 ~0.7s；pi 原生不渲染历史压缩块（对拍确认与原生一致，非漏，改它需上游）。
+- **机器事实**：~/.local/bin/env 坏 shim 已修（2026-12-17，备份 .shim-broken-202609）；pi thinking 级别按会话持久化，唤醒不套用新全局默认（改老会话用 RPC set_thinking_level 或 attach 内切换）。
