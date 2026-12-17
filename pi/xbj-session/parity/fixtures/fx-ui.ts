@@ -161,6 +161,10 @@ export default function (pi: ExtensionAPI) {
 				ctx.ui.setTitle("FX-TITLE-OK");
 				ctx.ui.setEditorText("FX-EDITORTEXT");
 				return;
+			case "throw":
+				// 本地命令异常：验证客户端不崩（emitError → 底栏扩展错误提示，
+				// attach 存活——2026-12-17 用户验收②）
+				throw new Error("fx-thrower-故意抛错");
 			default:
 				ctx.ui.notify(
 					"用法: /fx select|confirm|input|editor|notify|status|widget|title|settext|overlay|inline|footer|header|all",
@@ -173,7 +177,7 @@ export default function (pi: ExtensionAPI) {
 	pi.registerCommand("fx", {
 		description: "parity fixture: 扩展 UI 各类型（对拍用）",
 		getArgumentCompletions: (prefix: string) => {
-			const all = ["select", "confirm", "input", "editor", "notify", "status", "widget", "title", "settext", "overlay", "inline", "footer", "header", "all"];
+			const all = ["select", "confirm", "input", "editor", "notify", "status", "widget", "title", "settext", "overlay", "inline", "footer", "header", "throw", "all"];
 			const hit = all.filter((k) => k.startsWith(prefix));
 			return hit.length ? hit.map((value) => ({ value, label: value, description: "fx-ui fixture" })) : null;
 		},

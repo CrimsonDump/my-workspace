@@ -243,3 +243,34 @@ Ctrl+X 强停、q/Esc <300ms（键所有权状态机原样）、PI_OFFLINE 空�
   5→6），两臂 44/44；单测 `test-sync.ts` 13 项；原生 /reload 后 /seen
   补载验证（设计内补充路径）；真 pi 冒烟 1 条 模型服务（隔离目录，复刻
   /tmp/xbjs-smoke 配方：models.json 软链 + 隔离 broker）。
+
+### 三次交付（2026-12-17，修 agents-view 直构路径 /seen 崩溃 + Ctrl+X 二次确认）
+
+用户实测：`pi agents`→Enter→发消息→`/seen` → viewer 不弹且 attach 崩回
+列表；`pibg attach`（takeover 路径）同操作正常。根因（对拍+插桩定位）：
+
+- **直构路径（client/attach.mjs）没有本地 runner**——扩展命令只能 RPC 到
+  host 执行，host 的 RPC ui context 对 custom() 是 no-op，viewer 永远弹不出；
+- 流式中提交时客户端 IM 走 steer 分支，host 的 `_throwIfExtensionCommand`
+  拒绝扩展命令排队 → 错误响应回到客户端 → `RemoteAgentSession.prompt` 抛出
+  → editor.onSubmit 不被 await/catch（pi-tui editor.js:1134）→
+  uncaughtException → attach 崩回列表（抓屏：`Extension command "/seen"
+  cannot be queued…` + pi 的 crash reporter）。
+
+修法：
+
+- `attach.mjs`：`createAgentSessionFromServices({services, sessionManager: 镜像
+  sm})` 自建本地扩展宿主会话（与 takeover 同款全绑定 runner，返回值是
+  `{session, extensionsResult, …}` 包装）；创建失败退回 Fake 镜像（旧行为）。
+- `attach-core.mjs`：`RemoteAgentSession.prompt` 流式分支兑底（onPromptError
+  → im.showWarning，rejection 不再逃逸）；takeover/attach 两路径在 IM 就绪后
+  注入同一告警通道。
+- `agents-view.mjs`：**Ctrl+X 改二次确认**（用户定，防误杀）：首按只标记
+  （底栏「再按一次 Ctrl+X 停止…」+ 行首红 !>），3 秒内再按才真停（原
+  pibg stop 路径）；其他任意键/超时取消；renaming 态不响应。
+- 对拍新增 **arm-C**（agents-view.mjs 直起，不经 wrapper/pibg 路由）：c0-c8
+  覆盖直构路径的 /seen 真实捕获、流式中 /seen 崩溃回归、Ctrl+X 四态；
+  全量三臂 55/55（两次）。顺带修了 b8-reenter 的假阳性断言（无 since= 且
+  断中段文本；重进实际只渲染尾部，旧断言一直在假通过）与 b9 的 ← 重试。
+- 真 pi 冒烟 1 条 模型服务（隔离目录）：agents-view→Enter→/seen viewer+请求号+
+  消息 tab 真实内容 + ←回列表 + q 退全通。

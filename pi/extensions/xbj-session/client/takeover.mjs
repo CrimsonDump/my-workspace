@@ -233,6 +233,11 @@ async function takeover(im, sdk, opts) {
 	im.footer.setSession(session);
 	im.footer.setAutoCompactEnabled(session.autoCompactionEnabled);
 
+	// 6b) 提交路径的底栏告警（attach-core 的 onPromptError）：本地已注册的
+	// 命令在 localRunner 分支本地执行不走 RPC，但 host-only 扩展命令流式中
+	// 提交仍会撞 host 的 steer 拒绝——降级为警告而不是 uncaughtException。
+	session.onPromptError = (msg) => im["showWarning"]?.(msg);
+
 	// 7) ←（空编辑器）优雅退出（attach.mjs 同款，经 attach-core 共用实现）
 	const matchesKey = await loadMatchesKey();
 	installLeftExit(im, matchesKey);

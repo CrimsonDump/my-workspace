@@ -8,7 +8,8 @@
  *   Ctrl+R     重命名光标处会话（底部状态行变内联输入框：预填当前名，
  *              Enter 确认 / Esc 取消；确认后 spawnSync 调 `pibg rename`
  *              写 registry（flock））
- *   Ctrl+X     强制停下光标处会话：spawnSync `pibg stop <sid>`（kill
+ *   Ctrl+X     强制停下光标处会话（二次确认：首按只标记，3 秒内再按
+ *              才真停）：spawnSync `pibg stop <sid>`（kill
  *              broker、registry 转 stopped）；成功后刷新即走——该行随
  *              过滤消失；失败底栏报错，列表不动
  *
@@ -253,12 +254,15 @@ function draw() {
 	lines.push(
 		renaming
 			? "\x1b[2J\x1b[H\x1b[1m pi agents\x1b[0m  \x1b[2m重命名：Enter 确认 · Esc 取消\x1b[0m"
-			: "\x1b[2J\x1b[H\x1b[1m pi agents\x1b[0m  \x1b[2m↑↓/jk 移动 · Enter/→/l 进入 · ← 返回 · q/Esc 退出 · r 刷新 · Ctrl+R 重命名 · Ctrl+X 强停\x1b[0m",
+			: "\x1b[2J\x1b[H\x1b[1m pi agents\x1b[0m  \x1b[2m↑↓/jk 移动 · Enter/→/l 进入 · ← 返回 · q/Esc 退出 · r 刷新 · Ctrl+R 重命名 · Ctrl+X 强停（按两次）\x1b[0m",
 	);
 	lines.push("");
 	for (let i = 0; i < rows.length; i++) {
 		const { e, st } = rows[i];
-		const mark = i === cursor ? "\x1b[36m>\x1b[0m " : "  ";
+		const stopping = pendingStop && e.sessionId === pendingStop.sid;
+		const mark = i === cursor
+			? (stopping ? "\x1b[31m!>\x1b[0m " : "\x1b[36m>\x1b[0m ")
+			: "  ";
 		// 实时状态来自探活连接里的 get_state（流式中 / 空闲，同 pibg list /
 		// list_session）；idle 时长来自 registry lastActivity（get_state 无此字段，
 		// broker 5s 节流刷写，与 pibg list 同源）。st === {}（通但未应答）退化为空闲。
@@ -269,10 +273,34 @@ function draw() {
 	lines.push("");
 	if (renaming) {
 		lines.push(` 新名字：\x1b[36m${renaming.buf}▏\x1b[0m  \x1b[2m（原：${renaming.old} — Enter 确认 · Esc 取消）\x1b[0m`);
+	} else if (pendingStop) {
+		lines.push(` \x1b[31m再按一次 Ctrl+X 停止「${pendingStop.name}」（其他键取消，3 秒内有效）\x1b[0m`);
 	} else if (status) {
 		lines.push(` ${status}`);
 	}
 	process.stdout.write(lines.join("\n") + "\x1b[K");
+}
+
+// Ctrl+X 二次确认态（2026-12-17 用户定，防误杀：单发 Ctrl+X 只标记，3 秒内
+// 再按才真停；其他任意键或超时取消）。renaming 态不响应（键事件在那之前
+// 已被改名分支接住，ctrlx 事件不会进入本状态机）。
+let pendingStop = null; // { sid, name, timer } | null
+function setPendingStop(row) {
+	clearPendingStop();
+	pendingStop = {
+		sid: row.e.sessionId,
+		name: String(row.e.name || row.e.sessionId),
+		timer: setTimeout(() => {
+			pendingStop = null;
+			draw();
+		}, 3000),
+	};
+	draw();
+}
+function clearPendingStop() {
+	if (!pendingStop) return;
+	clearTimeout(pendingStop.timer);
+	pendingStop = null;
 }
 
 const refresh = async () => {
@@ -374,6 +402,12 @@ async function onData(buf) {
 			}
 			continue; // up/down/ctrlr/tab/ignore 在输入框里无意义
 		}
+		// Ctrl+X 待确认态：其他任意键先取消（键本身继续正常处理，无残留；
+		// ctrlx 除外——它走下方确认分支）
+		if (pendingStop && ev !== "ctrlx") {
+			clearPendingStop();
+			draw();
+		}
 		if (ev === "up" || ev === "k") {
 			cursor = cursor > 0 ? cursor - 1 : rows.length - 1;
 			draw();
@@ -391,22 +425,31 @@ async function onData(buf) {
 			draw();
 		} else if (ev === "ctrlx") {
 			// Ctrl+X（raw 0x18，与 r / Ctrl+R 区分）：强制停下光标处会话——
-			// spawnSync `pibg stop <sid>`（kill broker + registry 转 stopped）。
+			// **二次确认制**（2026-12-17 用户定，防误杀）：第一次只进待确认态
+			// （底栏提示 + 行标记，3 秒内再按才真停，其他键/超时取消）；真停
+			// 走 spawnSync `pibg stop <sid>`（kill broker + registry 转 stopped）。
 			// 成功后刷新即走（stoppedAt 条目被 snapshot 过滤，该行消失）；
 			// 失败底栏报 pibg stderr 末行，列表不动。恢复是显式操作（pibg
 			// send 唤醒 / pi attach），状态行顺带给一条找回路径。
 			const row = rows[cursor];
 			if (!row) continue;
-			const name = String(row.e.name || row.e.sessionId);
-			const w = spawnSync("pibg", ["stop", row.e.sessionId], { encoding: "utf8" });
-			if (w.status !== 0) {
-				status = `停止失败：${(w.stderr || w.stdout || w.error?.message || "").trim().split("\n").pop().slice(0, 80)}`;
+			if (pendingStop && pendingStop.sid === row.e.sessionId) {
+				// 3 秒内二次确认：真停
+				const name = pendingStop.name;
+				clearPendingStop();
+				const w = spawnSync("pibg", ["stop", row.e.sessionId], { encoding: "utf8" });
+				if (w.status !== 0) {
+					status = `停止失败：${(w.stderr || w.stdout || w.error?.message || "").trim().split("\n").pop().slice(0, 80)}`;
+					draw();
+					continue;
+				}
+				await refresh();
+				status = `已停止「${name}」（找回：pibg send ${name} "<消息>"，或 pibg list）`;
 				draw();
-				continue;
+			} else {
+				// 第一次：进入待确认态
+				setPendingStop(row);
 			}
-			await refresh();
-			status = `已停止「${name}」（找回：pibg send ${name} "<消息>"，或 pibg list）`;
-			draw();
 		} else if (ev === "enter" || ev === "right" || ev === "l") {
 			// Enter / → / l 同一条进入路径（renaming 态在上面已拦：l 是普通字符）
 			if (attaching) continue;

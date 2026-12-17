@@ -8,7 +8,7 @@
 
 ```bash
 cd pi/xbj-session/parity
-python3 run_parity.py                # 全量：arm-A（原生）+ arm-B（托管+attach）
+python3 run_parity.py                # 全量：arm-A（原生）+ arm-B（托管+attach）+ arm-C（agents-view 直构）
 python3 run_parity.py --arms A       # 只跑原生臂
 python3 run_parity.py --cases a10-seen,b12-seen
 python3 run_parity.py --work /tmp/x  # 换隔离目录（默认 /tmp/xbjs-parity）
@@ -24,15 +24,17 @@ python3 run_parity.py --keep         # 保留上次目录（调试用）
   不碰真实 `~/.pi/agent` 与 zpi/xbj registry。settings.json 装真实扩展集
   （my-workspace 包，过滤 auto-mem）——对拍必须带着真实扩展跑才保真。
 
-## 两臂
+## 三臂
 
 | 臂 | 进程 | 说明 |
 |---|---|---|
 | A | `node <sdk>/dist/cli.js --extension fixtures/fx-ui.ts`（cwd=wd） | 原生基准：不经 wrapper、不经托管 |
-| B | `pibg new`（broker+RPC host，`XBJ_SESSION_PI_BIN=fixtures/pi-bin-host.sh` 补挂 fixture）+ `pibg attach` | 被测臂：attach 客户端当前实现 |
+| B | `pibg new`（broker+RPC host，`XBJ_SESSION_PI_BIN=fixtures/pi-bin-host.sh` 补挂 fixture）+ `pibg attach` | 被测臂：takeover 路径（真 pi 客户端） |
+| C | `pibg new` 同 B + `node agents-view.mjs`（不经 wrapper/pibg 路由） | 被测臂：**agents-view 直构路径**（pi agents→Enter 同一条 client/attach.mjs；防与 takeover 路径漂移，2026-12-17 二次交付起） |
 
-两臂同 fake provider、同键序列、同断言集（可见文本 = 剥 ANSI 后子串/正则）。
-xbj 特有语义（← 退 agents 视图等）按各自预期分别断言。
+三臂同 fake provider、同隔离目录；B/C 键序列按各自入口分别驱动，断言集同源
+（可见文本 = 剥 ANSI 后子串/正则）。xbj 特有语义（← 退 agents 视图等）按
+各自预期分别断言。
 
 ## fixture 扩展（fixtures/fx-ui.ts）
 
@@ -75,6 +77,22 @@ xbj 特有语义（← 退 agents 视图等）按各自预期分别断言。
 | a12-settext | 扩展 setEditorText | `FX-EDITORTEXT` 预填 |
 | b15-hostfx | host 侧 UI 转发（layer-2） | 模型调 fx_ui → `fx-host-notify-可见`（relay 渲染）+ `fx-host-notify=shown`（工具结果） |
 
+### arm-C 基线 case（2026-12-17 二次交付，agents-view 直构路径）
+
+| case | 能力点 | 断言要点 |
+|---|---|---|
+| c0 | 列表→Enter 进会话 | parity-c 行可见；Enter 后「← agents」footer |
+| c1 | 首轮回复 | 「收到」（历史+链路） |
+| c2 | **/seen 有真实捕获**（验收①） | viewer + `请求 #N` + 消息 tab「你好」（磁盘补载） |
+| c3 | **流式中打 /seen 不崩**（用户实测 bug 回归） | LONGRUN 流式窗口内 /seen → viewer 弹出 + attach 存活到 `慢慢说19。`（旧代码：steer 被拒 → uncaughtException → 弹回列表） |
+| c4 | ← 回列表 | 「pi agents」重现 |
+| c5 | Ctrl+X 单按：只提示不停 | 「再按一次 Ctrl+X 停止」提示；j 取消后行仍在（探活）；再按重新进入待确认态（无残留） |
+| c6 | Ctrl+X 超时取消 | 4s 后提示自动消失，r 刷新列表正常 |
+| c7 | Ctrl+X 二次确认停 | 3s 内再按 → 「已停止」+ 行消失（空列表提示） |
+| c8 | q 退出 | 进程退出 |
+
+（c2/c3 依赖 c1 先跑过：host 需已产生捕获。）
+
 ### 诚实记录的坑（写 case 时踩过，防重蹈）
 
 - **fixture usage 纪律**（parent 2026-12-17）：assistant 条目必须带完整
@@ -107,6 +125,14 @@ xbj 特有语义（← 退 agents 视图等）按各自预期分别断言。
 - **setHeader 的可见性受 transcript 滚动影响**（header 在 chat 上方，历史
   长了滚出可视区）：断言用 notify 双向证明挂载/卸载，可见文本只作附加
   记录。
+- **断言必须加 since= 且验尾部**（2026-12-17 二次交付实测）：b8-reenter 曾
+  用「长流第8段」（中段消息）且无 since= ——重进只渲染历史尾部（18 条消息
+  在 30 行 pty 里中段必滚出视口），旧断言全靠首次会话的陈旧文本假阳性
+  「通过」，加 since= 后立刻暴露。重进类断言用尾部标志（如 b15 的
+  TOOLCALL-FX），首次往返类断言用尾部回复（「收到」）。
+- **重进/拆卸窗口的键要重试**：IM 拆卸→视图 stdin 监听就绪、重进 attach
+  未就绪之间存在吞键窗口，单次键可能被吃；列表态重发无害（Enter 有
+  attaching 守卫、← 是 ignore），断言配 3-4 次重试。
 
 ## 待补 case（新客户端迁移阶段）
 
@@ -153,6 +179,22 @@ b1/b4 验证仍通）。真 pi 冒烟（模型服务 真端点，1 条「只回�
 - **b4 收尾轮断言同样有 since=mark 竞争**（收尾可能在 mark 前渲染，全量跑
   第三次实测抖出 FAIL）：改成与 a4 同款的「工具结果定位之后的全文检查」。
   这也是坑清单里早已记录的模式，b4 此前漏改。
+
+三次交付（修 agents-view 路径 /seen 崩溃）时又发现并修的缺口：
+
+- **直构路径没有本地 runner**（与 takeover 路径的实质漂移）：扩展命令只能
+  RPC 到 host 执行——host 的 RPC ui context 对 custom() 是 no-op，/seen 永远
+  弹不出 viewer；且流式中提交时客户端 IM 走 steer 分支 → host 的
+  `_throwIfExtensionCommand` 拒绝（"cannot be queued"）→ 客户端
+  uncaughtException（editor.onSubmit 不被 await/catch，pi-tui editor.js:1134
+  直接调）→ attach 崩回列表（用户实测 pi agents→Enter→/seen）。修：
+  attach.mjs 用 `createAgentSessionFromServices` 自建本地扩展宿主会话
+  （注意返回值是 `{session, extensionsResult, …}` 包装，runner 在
+  `.session.extensionRunner`），与 takeover 同款全绑定 runner；两路径的
+  RemoteAgentSession.prompt 增加流式分支兑底（onPromptError → 底栏警告，
+  不让 rejection 逃逸成 uncaughtException）。
+- **b8-reenter 的旧断言是假阳性**：无 since= 且断中段文本（「长流第8段」），
+  重进实际只渲染历史尾部——旧代码一直在假通过（详见坑清单新条目）。
 
 历史注（保留防重踭）：arm-B 基线曾须等 attach-cluster 交付（中间态语法
 错误会弄挂 attach-client——14:23 实测），已于交付后完成迁移。

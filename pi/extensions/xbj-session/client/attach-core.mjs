@@ -616,7 +616,18 @@ export class RemoteAgentSession {
 				options.streamingBehavior === "steer"
 					? { type: "steer", message: text, images }
 					: { type: "follow_up", message: text, images };
-			await this.rpc.request(cmd, 60000);
+			// 流式提交的 rejection 不能逃逸：editor.onSubmit 不被 await/catch
+			// （pi-tui editor.js:1134 直接 this.onSubmit(result)），逃逸的 rejection
+			// 会撞 IM 的 uncaughtCrash → 劫持的 exit → attach 中断回列表（2026-12-17
+			// 实测：直构路径无本地 runner，流式中打 /seen → host 的 steer 对扩展
+			// 命令拒绝 "cannot be queued" → 崩）。降级为底栏警告，attach 存活。
+			// host 只在 host-only 扩展命令上会拒绝（本地注册的命令已在上面的
+			// localRunner 分支本地执行，不排队）。
+			try {
+				await this.rpc.request(cmd, 60000);
+			} catch (e) {
+				this._reportPromptError(e);
+			}
 			return;
 		}
 		try {
@@ -630,6 +641,20 @@ export class RemoteAgentSession {
 			}
 			throw e;
 		}
+	}
+
+	/**
+	 * 底栏警告通道（可选）：两路径（takeover / attach）在 IM 就绪后注入
+	 * im.showWarning。提交路径的 RPC 错误经它呈现，而不是抛回给不接异常的
+	 * 调用方（editor.onSubmit）。
+	 */
+	onPromptError = null;
+
+	_reportPromptError(e) {
+		console.error("attach-client: 提交出错:", e?.message || e);
+		try {
+			this.onPromptError?.(`发送失败：${String(e?.message || e).slice(0, 160)}`);
+		} catch {}
 	}
 
 	async steer(text, images) {

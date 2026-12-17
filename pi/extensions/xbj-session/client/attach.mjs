@@ -163,6 +163,27 @@ export async function attach(opts = {}) {
 		typeof state.sessionId === "string" ? { id: state.sessionId } : undefined,
 		entriesR.entries ?? [],
 	);
+	// 本地真扩展宿主（takeover 同款形状）：createAgentSessionFromServices 走真
+	// agent-session 的 _bindExtensionCore/_applyExtensionBindings，把本地
+	// ExtensionRunner 完整接好（appendEntry/exec/getCommands 等 runtime 动作
+	// 全部可用），runner 的 sessionManager 就是镜像 sm。没有它（旧直构路径），
+	// 扩展命令只能 RPC 到 host 执行——host 的 RPC ui context 对 custom() 是
+	// no-op，/seen 全屏永远弹不出；且流式中提交会被 host 的 steer 拒绝
+	// （"cannot be queued"）→ 客户端 uncaughtException → attach 崩回列表
+	// （2026-12-17 用户实测 pi agents→Enter→/seen）。prompts 一律经 RPC 走
+	// host，本地会话只做扩展宿主（takeover 路径里这个会话由 main.js
+	// --no-session 提供，这里自建；创建失败退回 Fake 镜像，行为同旧版）。
+	let localRunner = null;
+	try {
+		// 返回 { session, extensionsResult, modelFallbackMessage } 包装（sdk.js）
+		const local = await sdk.createAgentSessionFromServices({
+			services,
+			sessionManager: sm,
+		});
+		localRunner = local.session.extensionRunner;
+	} catch (e) {
+		console.error("attach: 本地扩展宿主创建失败（扩展命令将走 host RPC）:", e?.message || e);
+	}
 	session = new RemoteAgentSession({
 		rpc,
 		services,
@@ -171,6 +192,7 @@ export async function attach(opts = {}) {
 		messages: messagesR.messages ?? [],
 		commands: (commandsR.commands ?? []).filter((c) => c.source === "extension"),
 		sdk,
+		localRunner,
 	});
 	session._installManager(sm); // appendLabelChange 改道 RPC set_session_name
 	session._refreshUsage();
@@ -220,6 +242,8 @@ export async function attach(opts = {}) {
 	});
 	imRef = im;
 	relay.attach(im);
+	// 提交路径的底栏告警（attach-core 的 onPromptError）：im 就绪后注入
+	session.onPromptError = (msg) => im["showWarning"]?.(msg);
 
 	// —— 拆卸通知：IM 一旦开始 shutdown（← 空编辑器 / Ctrl+D / Ctrl+C×2 /
 	// /quit，任一路径都汇到 im.shutdown()），键盘所有权即刻交还调用方——

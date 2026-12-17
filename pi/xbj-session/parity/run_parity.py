@@ -589,18 +589,39 @@ def run_arm_b(agent, broker, wd, logs, res: Results, only=None):
 
         # b8 重进（agents 视图 Enter 回会话 → 历史重放渲染）
         if want("b8-reenter"):
-            s.keys(b"\r")  # 列表只有这一个会话，Enter 即进
-            ok = s.wait_for("长流第8段。", timeout=30)
-            res.check("b8-reenter", ok, "重进后未见历史重放（长流末段）")
+            # 断言用尾部标志（b15 的 TOOLCALL-FX）：重进渲染的是历史尾部，
+            # 18 条消息在 30 行 pty 里必然滚出中段（曾用「长流第8段」断言——
+            # 中段文本不可见，今早的 PASS 是无 since= 的陈旧匹配假阳性）。
+            # Enter 重试：拆卸→视图 stdin 监听就绪之间存在吞键窗口（同 b9 的
+            # ← 重试；attaching 守卫防重入，列表态重发 Enter 无害）。
+            ok = False
+            for _attempt in range(3):
+                time.sleep(0.8)
+                m = s.mark()
+                s.keys(b"\r")  # 列表只有这一个会话，Enter 即进
+                if s.wait_for("TOOLCALL-FX", timeout=12, since=m):
+                    ok = True
+                    break
+            res.check("b8-reenter", ok, "重进后未见历史尾部重放（TOOLCALL-FX）")
 
         # b9 退出：agents 视图 q
         if want("b9-quit"):
+            ok_list = True
             if want("b8-reenter"):  # 还在会话里：先 ← 回列表
-                time.sleep(0.5)
-                s.keys(b"\x1b[D")
-                s.wait_for(re.compile(r"pi agents"), timeout=6)
+                # ← 重试：重进后 IM 输入通道就绪前的 ← 会被吃（列表里 ← 是
+                # ignore，重发无害）；就绪判定 = 「pi agents」重现
+                ok_list = False
+                for _attempt in range(4):
+                    time.sleep(1.0)
+                    m = s.mark()
+                    s.keys(b"\x1b[D")
+                    if s.wait_for(re.compile(r"pi agents"), timeout=4, since=m):
+                        ok_list = True
+                        break
             s.keys(b"q")
-            res.check("b9-quit", s.exited(timeout=8), "agents 视图 q 未退出进程")
+            ok_exit = s.exited(timeout=8)
+            res.check("b9-quit", ok_exit,
+                      f"agents\u89c6\u56fe q \u9000\u51fa={ok_exit}\uff08\u2190 \u56de\u5217\u8868={ok_list}\uff09")
     finally:
         s.close()
 
@@ -609,10 +630,185 @@ def run_arm_b(agent, broker, wd, logs, res: Results, only=None):
 
 
 # ---------------------------------------------------------------------------
+# arm-C：agents-view 进程内进出（直构路径 client/attach.mjs）
+# ---------------------------------------------------------------------------
+
+def run_arm_c(agent, broker, wd, logs, res: Results, only=None):
+    """pi agents → Enter 进会话（agents-view.mjs 直起，不经 wrapper/pibg 路由）。
+
+    与 arm-B（pibg attach，takeover 路径）同 fake provider 同隔离目录，验证
+    直构路径的扩展命令本地执行：/seen 弹 viewer 且有 host 侧真实捕获；
+    流式中打 /seen 不再崩（2026-12-17 用户实测 pi agents→Enter→/seen 崩回
+    列表：直构路径无本地 runner，steer RPC 被 host 拒绝 → uncaughtException
+    → attach 中断）。"""
+    env = base_env(agent, broker)
+    env["XBJ_SESSION_NODE"] = NODE
+    env["XBJ_SESSION_PI_BIN"] = FX_HOST_BIN  # host 补挂 fixture（与 arm-B 同）
+
+    def want(case):
+        return only is None or case in only
+
+    name = "parity-c"
+    print(f"\n[arm-C agents-view] pibg new {name}（cwd={wd}）")
+    r = run([PIBG, "new", "--brief", "--name", name, "--cwd", wd, "--", "你好"],
+            env=env, cwd=wd, check=False)
+    if r.returncode != 0:
+        res.check("c0-spawn-host", False, f"pibg new 失败: {r.stderr.strip()[:200]}")
+        return
+    res.check("c0-spawn-host", True)
+
+    view = os.path.realpath(os.path.join(HERE, "..", "agents-view.mjs"))
+    att_name = "armC-agents-view"
+    s = PtySession([NODE, view], cwd=wd, env=env, name=att_name,
+                   log_path=os.path.join(logs, f"{att_name}.ansi"))
+    try:
+        # 就绪：列表里出现会话行（agents-view 只列 live 会话，parity-b 已停不干扰）
+        if not s.wait_for(re.compile(r"parity-c"), timeout=60):
+            res.check("c0-agents-ready", False, "agents-view 未就绪（未见 parity-c 行）")
+            return
+        res.check("c0-agents-ready", True)
+
+        # Enter 进会话 → 直构路径 attach（client/attach.mjs）就绪
+        m = s.mark()
+        s.keys(b"\r")
+        if not s.wait_for("← agents", timeout=90):
+            res.check("c0-enter-attach", False, "Enter 后 attach 未就绪（未见 ← agents footer）")
+            return
+        res.check("c0-enter-attach", True)
+
+        # c1 首轮回复（历史 + host 链路）
+        if want("c1-roundtrip"):
+            res.check("c1-roundtrip", s.wait_for("收到", timeout=120), "未见首条回复「收到」")
+
+        # c2 /seen 有真实数据（验收①：与 pibg attach 路径行为一致）。断言
+        # 要求「请求 #N」而不只 what-model-sees：启动资源列表同样含该字样。
+        if want("c2-seen-data"):
+            time.sleep(1.5)  # host 落盘 + flush
+            m = s.mark()
+            s.keys(b"/seen\r")
+            ok_view = s.wait_for(re.compile(r"what-model-sees"), timeout=10, since=m)
+            ok_num = s.wait_for(re.compile(r"\u8bf7\u6c42 #\d+"), timeout=5, since=m) if ok_view else False
+            ok_content = False
+            if ok_num:
+                time.sleep(0.5)
+                m4 = s.mark()
+                s.keys(b"4")  # 消息标签：host 侧对话原文
+                ok_content = s.wait_for(re.compile(r"\u4f60\u597d"), timeout=5, since=m4)
+                s.keys(b"q")
+                time.sleep(1.0)
+            res.check("c2-seen-data", ok_view and ok_num and ok_content,
+                      f"viewer={ok_view} \u8bf7\u6c42\u53f7={ok_num} \u5185\u5bb9={ok_content}")
+
+        # c3 流式中打 /seen（崩溃回归：旧代码 steer 被拒 → uncaughtException →
+        # 弹回列表；新代码本地执行弹 viewer，且 attach 存活到 LONGRUN 收尾）。
+        # 断言用「请求 #N」：启动资源列表里也有 "what-model-sees" 字样，
+        # 单用它会把崩回列表误判成 viewer 弹出（首次实测踩过）。
+        if want("c3-seen-streaming"):
+            time.sleep(1.0)
+            m = s.mark()
+            s.type_text("LONGRUN")
+            # 立即 /seen：撞进流式窗口（LONGRUN 20 chunk × 0.15s ≈ 3s）
+            s.keys(b"/seen\r")
+            ok_num = s.wait_for(re.compile(r"\u8bf7\u6c42 #\d+"), timeout=10, since=m)
+            ok_alive = False
+            if ok_num:
+                s.keys(b"q")
+                time.sleep(0.5)
+                m5 = s.mark()
+                # attach 存活证明：LONGRUN 收尾文本在会话里渲染（崩了就回列表了）。
+                # LONGRUN 是 20 个 chunk 编号 0-19，尾段是「慢慢说19。」
+                ok_alive = s.wait_for(re.compile(r"\u6162\u6162\u8bf419"), timeout=30, since=m5)
+            res.check("c3-seen-streaming", ok_num and ok_alive,
+                      f"viewer(\u8bf7\u6c42\u53f7)={ok_num} attach\u5b58\u6d3b={ok_alive}")
+
+        # c4 ← 回列表（后续 Ctrl+X 用例在列表层跑）
+        if want("c4-back-list"):
+            time.sleep(0.5)
+            m = s.mark()
+            s.keys(b"\x1b[D")
+            res.check("c4-back-list", s.wait_for(re.compile(r"pi agents"), timeout=10, since=m),
+                      "← 未回列表")
+
+        # c5 单次 Ctrl+X：提示出现、会话照跑；其他键取消；取消后再按重新
+        # 进入待确认态（无残留状态）
+        if want("c5-ctrlx-single"):
+            time.sleep(1.0)
+            m = s.mark()
+            s.keys(b"\x18")  # Ctrl+X（raw 0x18）
+            ok_hint = s.wait_for(re.compile(r"\u518d\u6309\u4e00\u6b21 Ctrl\+X \u505c\u6b62"), timeout=5, since=m)
+            # 其他键取消（j 移动光标）→ 提示从新帧里消失
+            time.sleep(0.3)
+            m2 = s.mark()
+            s.keys(b"j")
+            time.sleep(0.5)
+            s.keys(b"r")  # 刷新重绘：行还在（探活通过）= 会话照跑
+            ok_row = s.wait_for(re.compile(r"parity-c"), timeout=10, since=m2)
+            vis = s.snapshot()
+            new_text = vis  # 已用 since 窗口内新帧；再按整体缓冲验残留
+            ok_cancel = "\u518d\u6309\u4e00\u6b21" not in vis[vis.rfind("pi agents"):] if ok_row else False
+            # 无残留：取消后再按 Ctrl+X 应重新进入待确认（而非直接停）
+            ok_rearm = False
+            if ok_cancel:
+                time.sleep(0.3)
+                m3 = s.mark()
+                s.keys(b"\x18")
+                ok_rearm = s.wait_for(re.compile(r"\u518d\u6309\u4e00\u6b21 Ctrl\+X \u505c\u6b62"), timeout=5, since=m3)
+                s.keys(b"j")  # 取消，回到普通态
+                time.sleep(0.5)
+            res.check("c5-ctrlx-single", ok_hint and ok_row and ok_cancel and ok_rearm,
+                      f"\u63d0\u793a={ok_hint} \u4f1a\u8bdd\u7167\u8dd1={ok_row} "
+                      f"\u53d6\u6d88\u5e72\u51c0={ok_cancel} \u91cd\u65b0\u8fdb\u5165\u5f85\u786e\u8ba4={ok_rearm}")
+
+        # c6 超时取消：单按后 3 秒不动作 → 自动回普通态，列表正常
+        if want("c6-ctrlx-timeout"):
+            time.sleep(1.0)
+            m = s.mark()
+            s.keys(b"\x18")
+            ok_hint = s.wait_for(re.compile(r"\u518d\u6309\u4e00\u6b21 Ctrl\+X \u505c\u6b62"), timeout=5, since=m)
+            ok_timeout = False
+            if ok_hint:
+                time.sleep(4.0)  # 超时（3s）后自动重绘回普通态
+                m2 = s.mark()
+                s.keys(b"r")  # 刷新：行仍在 = 会话照跑，提示不再现
+                ok_row = s.wait_for(re.compile(r"parity-c"), timeout=10, since=m2)
+                if ok_row:
+                    vis = s.snapshot()
+                    ok_timeout = "\u518d\u6309\u4e00\u6b21" not in vis[vis.rfind("pi agents"):]
+            res.check("c6-ctrlx-timeout", ok_hint and ok_timeout,
+                      f"\u63d0\u793a={ok_hint} \u8d85\u65f6\u53d6\u6d88\u540e\u5217\u8868\u6b63\u5e38={ok_timeout}")
+
+        # c7 二次确认：3 秒内再按 Ctrl+X → 真停（行消失 + 状态行报已停）
+        if want("c7-ctrlx-confirm"):
+            time.sleep(1.0)
+            m = s.mark()
+            s.keys(b"\x18")
+            ok_hint = s.wait_for(re.compile(r"\u518d\u6309\u4e00\u6b21 Ctrl\+X \u505c\u6b62"), timeout=5, since=m)
+            ok_stop = False
+            if ok_hint:
+                s.keys(b"\x18")  # 3 秒内二次确认
+                ok_stop = s.wait_for(re.compile(r"\u5df2\u505c\u6b62"), timeout=20, since=m)
+                if ok_stop:
+                    # 行被过滤：只剩空列表提示（parity-c 是唯一 live 会话）
+                    ok_stop = s.wait_for(re.compile(r"\u6ca1\u6709\u8fd0\u884c\u4e2d\u7684"), timeout=10, since=m)
+            res.check("c7-ctrlx-confirm", ok_hint and ok_stop,
+                      f"\u5f85\u786e\u8ba4\u63d0\u793a={ok_hint} \u505c\u6b62+\u884c\u6d88\u5931={ok_stop}")
+
+        # c8 q 退出
+        if want("c8-quit"):
+            time.sleep(0.5)
+            s.keys(b"q")
+            res.check("c8-quit", s.exited(timeout=8), "q 未退出进程")
+    finally:
+        s.close()
+
+    run([PIBG, "stop", name], env=env, cwd=wd, check=False, timeout=30)
+
+
+# ---------------------------------------------------------------------------
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--arms", default="A,B", help="A / B / A,B")
+    ap.add_argument("--arms", default="A,B,C", help="A / B / C / 任意逗号组合")
     ap.add_argument("--cases", default=None, help="逗号分隔的 case 名（默认全量）")
     ap.add_argument("--work", default="/tmp/xbjs-parity")
     ap.add_argument("--keep", action="store_true", help="保留既有 work 目录")
@@ -647,6 +843,8 @@ def main():
             run_arm_a(agent, broker, wd, logs, res, only)
         if "B" in arms:
             run_arm_b(agent, broker, wd, logs, res, only)
+        if "C" in arms:
+            run_arm_c(agent, broker, wd, logs, res, only)
 
         report = os.path.join(logs, "parity-report.md")
         n_fail = res.report(report)
