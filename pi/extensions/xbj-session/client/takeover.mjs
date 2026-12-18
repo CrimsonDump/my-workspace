@@ -128,7 +128,7 @@ export async function installClientTakeover(opts = {}) {
 				process.exit(result.code);
 			}
 			try {
-				await enterAgentsView();
+				await enterAgentsView(socket);
 			} catch (e) {
 				// 转视图失败也不能让 rejection 逃逸（同上红线）：报错真退
 				console.error("takeover: 进 agents 视图失败:", e?.stack || e);
@@ -142,8 +142,9 @@ export async function installClientTakeover(opts = {}) {
 	};
 }
 
-/** 会话退出后进程内转 agents 视图（动态 import 避免静态循环依赖）。 */
-async function enterAgentsView() {
+/** 会话退出后进程内转 agents 视图（动态 import 避免静态循环依赖）。
+ * socket → sid 传入：视图把光标钉在刚退出的会话上 + « 标记（重名也能认出）。 */
+async function enterAgentsView(socket) {
 	if (!process.stdout.isTTY || !process.stdin.isTTY) {
 		process.exit(0); // 非 tty（脚本管道）：纯会话客户端，直接退
 	}
@@ -161,7 +162,8 @@ async function enterAgentsView() {
 	};
 	process.stdin.on("data", tmp);
 	try {
-		await runAgentsView(); // 挂监听即返回；事件循环归视图（finishExit 退出）
+		const focusSid = socket ? path.basename(socket).replace(/\.sock$/, "") : null;
+		await runAgentsView(focusSid ? { focusSid } : {}); // 挂监听即返回；事件循环归视图（finishExit 退出）
 	} finally {
 		process.stdin.removeListener("data", tmp);
 	}

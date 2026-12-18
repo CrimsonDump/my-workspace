@@ -77,9 +77,79 @@ function errText(err: unknown): string {
 	return err instanceof Error ? err.message : String(err);
 }
 
-function defaultName(task: string): string {
-	const s = task.replace(/\s+/g, " ").trim().slice(0, 20);
-	return s || "agent";
+// ---------------------------------------------------------------------------
+// 后台会话自动命名（2026-12-18 用户定，见工厂内 agent_settled 块）：首轮后
+// 用当前模型侧调把任务总结成短名，pibg rename --auto 写登记表——只动
+// nameSource=auto（占位名）的条目，用户起过名的绝不碰。
+
+function messageText(content: unknown): string {
+	if (typeof content === "string") return content;
+	if (Array.isArray(content)) {
+		return content
+			.filter((b) => b && typeof b === "object" && (b as { type?: string }).type === "text")
+			.map((b) => String((b as { text?: string }).text ?? ""))
+			.join(" ");
+	}
+	return "";
+}
+
+/** 模型侧调：首条用户消息（+助手首轮回应节选）换一个 ≤12 字短名；不进主对话。 */
+async function summarizeTitle(
+	ctx: { model?: unknown; modelRegistry: unknown },
+	firstUser: string,
+	firstReply: string,
+): Promise<string> {
+	const model = ctx.model;
+	if (!model) return "";
+	// complete 走 pi 自己的模型层（带重试/鉴权）；reasoningEffort 压低思考档
+	// （MaaS 不发 effort 会按 max 想——起个名不值得想 4000 token）
+	const registry = ctx.modelRegistry as {
+		complete: (m: unknown, c: unknown, o?: unknown) => Promise<{ content?: unknown }>;
+	};
+	const out = await registry.complete(
+		model,
+		{
+			systemPrompt:
+				"你给 AI 编程助手的会话起名。读用户请求与助手回应，输出一个不超过 12 个字的中文短语，概括这个会话在做什么（做什么事/查什么/修什么）。只输出名字本身：不带引号、标点、前缀或任何解释。",
+			messages: [
+				{
+					role: "user",
+					content: `用户请求：\n${firstUser.slice(0, 1500)}\n\n助手回应（节选）：\n${firstReply.slice(0, 800)}`,
+					timestamp: Date.now(),
+				},
+			],
+		},
+		{ signal: AbortSignal.timeout(60_000), reasoningEffort: "low" },
+	);
+	return messageText(out.content);
+}
+
+/** 模型输出的名字归一化：取首行、剥引导词/引号/尾标点、空白折叠、≤32 字符（同 pibg rename 校验）。 */
+function sanitizeTitle(raw: string): string {
+	const s = (raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)[0] ?? "")
+		.replace(/^(名字|会话名|标题|name)\s*[:：]\s*/, "")
+		.replace(/^["'「『《]+/, "")
+		.replace(/["'」』》。.，,！!？?~～\s]+$/, "")
+		.replace(/["「」]/g, "")
+		.replace(/\s+/g, " ")
+		.trim();
+	return Array.from(s).slice(0, 32).join("");
+}
+
+async function autoname(
+	pi: ExtensionAPI,
+	ctx: { model?: unknown; modelRegistry: unknown; sessionManager: { buildSessionProjection: () => { messages: { role: string; content: unknown }[] } }; ui?: { notify: (m: string, l?: string) => void } },
+	sid: string,
+): Promise<void> {
+	const msgs = ctx.sessionManager.buildSessionProjection().messages;
+	const firstUser = msgs.find((m) => m.role === "user");
+	const userText = firstUser ? messageText(firstUser.content).trim() : "";
+	if (!userText) return; // 还没说过话（不该发生：settle 前必有 prompt）
+	const firstReply = messageText((msgs.find((m) => m.role === "assistant") ?? {}).content);
+	const name = sanitizeTitle(await summarizeTitle(ctx, userText, firstReply));
+	if (!name) return;
+	await runPibg(pi, ["rename", "--auto", sid, name], 30_000);
+	ctx.ui?.notify?.(`会话已自动命名：「${name}」`, "info");
 }
 
 // ---------------------------------------------------------------------------
@@ -123,6 +193,27 @@ export default async function (pi: ExtensionAPI) {
 	// 触发规则写进 description（自定义开头启用后 pi 不再生成 <tools>/<rules> 段，
 	// promptSnippet/promptGuidelines 模型看不到——2026-12-16 用户定）；会话名 /
 	// 深度上限 / 唤醒语义在结果与拒绝错误里按次交付
+
+	// --- 后台会话自动命名（2026-12-18 用户定）---------------------------
+	// XBJ_SESSION_SESSION_ID 存在 = 本进程是 broker 托管的后台会话（客户端
+	// 接管 / resume 交接进程在上面已早退，到不了这里）。首个非中止的
+	// agent_settled 后，用当前模型做一次侧调（不经主对话：不进上下文、不碰
+	// 缓存），把任务总结成 ≤12 字短名写进登记表——pibg rename --auto 只动
+	// nameSource=auto（占位名）的条目，用户起过名（-n / Ctrl+R / pibg rename）
+	// 的绝不碰。一次性：本进程无论成败只试一次（失败等下次唤醒的新进程再
+	// 试）；fire-and-forget，不阻塞 settled 事件（send --wait 等它回家）。
+	const hostedSid = process.env.XBJ_SESSION_SESSION_ID;
+	if (hostedSid) {
+		let autonameTried = false;
+		pi.on("agent_settled", (event, ctx) => {
+			if (autonameTried || event.aborted) return;
+			autonameTried = true;
+			void autoname(pi, ctx, hostedSid).catch(() => {
+				/* 起名失败不影响会话：占位名还在，下次唤醒再试 */
+			});
+		});
+	}
+
 	// --- open_session (available in every session, depth-guarded in pibg) -----
 
 	pi.registerTool({
@@ -143,13 +234,24 @@ export default async function (pi: ExtensionAPI) {
 			if (!fs.existsSync(cwd)) {
 				return { content: [{ type: "text", text: `cwd 不存在: ${cwd}` }], details: {} };
 			}
-			const name = (params.name?.trim() || defaultName(params.task)).replace(/\s+/g, " ").slice(0, 32) || "agent";
-			const args = ["new", "--brief", "--name", name, "--cwd", cwd];
+			// 名字三态（2026-12-18）：显式 name → 用户名（模型不覆盖）；不传 →
+			// pibg 落占位名（任务首行）+ 首轮后自动总结改名，所以这里别替它
+			// 拍 --name，用返回的 sid 当稳定 target（名字会被自动改）
+			const args = ["new", "--brief", "--cwd", cwd];
+			const explicitName = params.name?.trim().replace(/\s+/g, " ").slice(0, 32);
+			if (explicitName) args.push("--name", explicitName);
 			if (params.model?.trim()) args.push("--model", params.model.trim());
 			args.push("--", params.task);
 			try {
 				const r = await runPibg(pi, args, 180_000, signal);
-				const lines = [r.stdout, `发消息：send_msg(target="${name}")；停止：close_session(target="${name}")（CC / shell 侧等价 CLI：pibg send|stop ${name}）。`];
+			const sid = (r.stdout.match(/pi 会话 ([\w.-]+)/) || [])[1] || "";
+			const target = sid || explicitName || "";
+			const lines = [
+				r.stdout,
+				target
+					? `发消息：send_msg(target="${target}")；停止：close_session(target="${target}")（sid 不随改名变；名字可用 list_session 查）。`
+					: `发消息/停止：先用 list_session 查目标（本次未拿到 sid）。`,
+			];
 				lines.push(
 					process.env.XBJ_SESSION_SESSION_ID
 						? "子会话已记录 parentSid，可用 send_msg(target=\"parent\") 回报本会话。"

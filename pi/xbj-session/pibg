@@ -32,11 +32,14 @@ Usage:
                                           # stopped sessions wake on send;
                                           # --wait blocks for the reply (timeout returns)
     pibg stop <name|sessionId>            # kill pi + entry -> stopped
-    pibg rename <name|sessionId> <new-name>
+    pibg rename [--auto] <name|sessionId> <new-name>
                                           # 重命名登记表条目（agents-view 的
                                           #   Ctrl+R 走这里；活的会话顺带
                                           #   set_session_name 同步 pi 显示名，
-                                          #   已停的唤醒时经 -n 自动对齐）
+                                          #   已停的唤醒时经 -n 自动对齐）。
+                                          #   --auto（会话内自动命名用）：
+                                          #   只改 nameSource=auto 的条目
+                                          #   （占位名），用户起过名的绝不碰
     pibg attach <name|sessionId> [msgs...] # attach 完全体 TUI（退出即走，会话照跑；
                                           #   msgs 依次作为初始 prompt，wrapper 默认化用它；
                                           #   stopped / 不在册的会话 id 自动唤醒或收编托管）
@@ -656,10 +659,21 @@ def ensure_hosted(
             else:
                 e_cwd = os.path.abspath(cwd or os.getcwd())
                 e_name = name or os.path.basename(e_cwd.rstrip("/")) or sid
+            # nameSource（自动命名用）：显式 name → user；会话文件里的
+            # session_info 名等于目录名 → 多半是 broker 当年的占位名 → auto
+            # （首轮后由模型接管改名）；否则（个性化的 -n 名）→ user。
+            # 目录名兜底的 → auto
+            if name:
+                e_source = "user"
+            elif path is not None and read_session_name(path):
+                e_source = "auto" if e_name == os.path.basename(e_cwd.rstrip("/")) else "user"
+            else:
+                e_source = "auto"
             now = bg.now_ms()
             e = {
                 "sessionId": sid,
                 "name": e_name,
+                "nameSource": e_source,
                 "task": "adopted foreground session",
                 "cwd": e_cwd,
                 "depth": 0,
@@ -779,9 +793,17 @@ def slugify(text: str) -> str:
     return s.strip("-")[:16] or "pi"
 
 
-def default_name(task: str) -> str:
-    first = next((w for w in task.split() if not w.startswith("-")), "")
-    return slugify(first)
+def default_name(task: str, cwd: str | None = None) -> str:
+    """占位名（nameSource=auto）：首轮 agent_settled 后由会话内扩展做一次
+    模型侧调总结改名（pibg rename --auto），这里只负责「起名前的那几秒」
+    别太难看。有任务 → 任务首行前 20 字符；无任务（wrapper 裸起）→ cwd
+    目录名（与旧默认一致，重名问题由模型接管后清零）。"""
+    head = " ".join(w for w in task.split() if not w.startswith("-"))[:20].strip()
+    if head:
+        return head
+    if cwd:
+        return os.path.basename(cwd.rstrip("/")) or "pi"
+    return "pi"
 
 
 def cmd_new(rest: list[str]) -> None:
@@ -807,17 +829,30 @@ def cmd_new(rest: list[str]) -> None:
         if attach:
             _die_code(f"已达到嵌套上限（当前深度 {my_depth}，maxDepth={cfg['maxDepth']}）；调整 {bg.config_path()} 的 maxDepth（0 = 不限）", 75)
         die(f"已达到嵌套上限（当前深度 {my_depth}，maxDepth={cfg['maxDepth']}）；调整 {bg.config_path()} 的 maxDepth（0 = 不限）")
-    name = ((ex.get("name") if attach else None) or args.get("--name") or default_name(task)).strip() or "pi"
     cwd = os.path.abspath(args.get("--cwd") or os.getcwd())
     if not os.path.isdir(cwd):
         if attach:
             _die_code(f"cwd 不存在: {cwd}", 75)
         die(f"cwd 不存在: {cwd}")
+    # 名字三态（2026-12-18 用户定「默认名字模型介入简单总结，用户改过的话就
+    # 用用户改的」）：显式 -n/--name → nameSource=user（模型永不覆盖）；
+    # 占位名（任务首行 / 目录名）→ nameSource=auto，首轮后由会话内扩展
+    # 调模型改成短总结名（pibg rename --auto 只动 auto 条目）
+    explicit_name = (ex.get("name") if attach else None) or args.get("--name")
+    if explicit_name:
+        name = str(explicit_name).strip()
+        name_source = "user"
+    else:
+        name = default_name(task, cwd).strip()
+        name_source = "auto"
+    if not name:
+        name = "pi"
     sid = "pibg-" + time.strftime("%m%d%H%M%S") + "-" + slugify(name) + "-" + os.urandom(2).hex()
     now = bg.now_ms()
     entry: dict[str, Any] = {
         "sessionId": sid,
         "name": name,
+        "nameSource": name_source,
         "task": task[:200],
         "cwd": cwd,
         "depth": int(args.get("--depth") or my_depth + 1),
@@ -1158,7 +1193,16 @@ def cmd_rename(rest: list[str]) -> None:
     发 set_session_name（rpc-commands.md；pi 会往会话文件追加一条
     session_info，get_state 的 sessionName 随之更新）；已停的不动——唤醒时
     broker 拿登记表里的新名字作 -n 传给 pi（main.js 的 --name 语义：启动
-    即 appendSessionInfo），自动对齐。"""
+    即 appendSessionInfo），自动对齐。
+
+    --auto（2026-12-18 用户定「默认名字模型介入简单总结，用户改过的话就用
+    用户改的」）：会话内扩展首轮总结出来的名字走这条路。只动 nameSource=
+    auto（占位名）的条目；user（-n / Ctrl+R / pibg rename）和 model（已经
+    模型起过名，防唤醒后反复改）都跳过；无 nameSource 的存量条目一律按
+    user 处理（12-18 人工梳理过一轮，不自动覆盖）。"""
+    auto = rest[:1] == ["--auto"]
+    if auto:
+        rest = rest[1:]
     if len(rest) < 2:
         die("rename 需要目标（name 或 session id）和新名字")
     target = rest[0]
@@ -1174,8 +1218,14 @@ def cmd_rename(rest: list[str]) -> None:
     if old_name == new_name:
         print(f"名字未变（\"{new_name}\"）。")
         return
+    if auto:
+        src = e.get("nameSource")
+        if src != "auto":
+            why = {"user": "用户起的名字", "model": "已由模型起过名"}.get(src, "存量条目（无 nameSource，按用户名处理）")
+            print(f"跳过自动命名：「{old_name}」{why}，保持不变。")
+            return
     live = (not e.get("stoppedAt")) and probe(e) is not None
-    bg.update_entry(sid, name=new_name)
+    bg.update_entry(sid, name=new_name, nameSource=("model" if auto else "user"))
     note = ""
     if live:
         try:
