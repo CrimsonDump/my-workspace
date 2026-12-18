@@ -1,4 +1,5 @@
 #!/bin/sh
+# xbj-session pi wrapper
 # pi launcher: bundled node 24. xbj-session 施工第 4 步起，裸交互启动默认
 # 后台托管：spawn 一个 detached bg-broker 会话（pi/extensions/xbj-session/，
 # 设计文档 pi/docs/xbj-session-design.md）并立即 exec attach 客户端
@@ -48,10 +49,97 @@
 #   pibg 写进 entry.piArgs，broker 拼进 spawn 的 pi 的 argv（仅本次 spawn
 #   生效，非粘滞）；活会话不重启，附加参数打提示不生效。
 # 安装时 pibg 与本 wrapper 必须同为 socket 版（install.sh 保证；混装会在
-# 交互启动路径上挂掉）。原启动器备份在 ~/.local/bin/pi.fg-legacy。
-NODE="$HOME/.local/pi-node/bin/node"
-CLI="$HOME/.local/lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"
-export PATH="$HOME/.local/pi-node/bin:$PATH"
+# 交互启动路径上挂掉）。原启动器备份在安装目录的 pi.fg-legacy。
+#
+# 路径解析（不再硬编码 ~/.local 布局；system-wide npm 安装与 ~/.local 都行）：
+#   node: XBJ_SESSION_NODE > ~/.local/pi-node/bin/node > PATH 的 node
+#   pi 包: XBJ_SESSION_PI_CLI（dist/cli.js 路径，fixture 用）>
+#          XBJ_SESSION_PI_SDK（dist/index.js）> ~/.local/lib/node_modules >
+#          /usr/local/lib/node_modules > /usr/lib/node_modules > npm root -g >
+#          PATH 上其它 pi 启动器 realpath 反推
+#   pibg: XBJ_SESSION_PIBG > ~/.local/bin/pibg > PATH 的 pibg
+#
+# 旧 /usr/local/bin/pi 是 IPv4 优先套壳（容器 TUN VPN 下 IPv6 不通：TCP 能
+# 连、TLS 被 reset）。wrapper 接管该路径后沿用同一 NODE_OPTIONS 注入，下行
+# pibg / broker / attach 客户端全部继承；XBJ_SESSION_NO_IPV4=1 可跳过。
+if [ "${XBJ_SESSION_NO_IPV4:-0}" != 1 ]; then
+	case " ${NODE_OPTIONS:-} " in
+		*" --dns-result-order=ipv4first "*) ;;
+		*) NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--dns-result-order=ipv4first --no-network-family-autoselection" ;;
+	esac
+	export NODE_OPTIONS
+fi
+
+resolve_node() {
+	if [ -n "${XBJ_SESSION_NODE:-}" ]; then echo "$XBJ_SESSION_NODE"; return; fi
+	if [ -x "$HOME/.local/pi-node/bin/node" ]; then echo "$HOME/.local/pi-node/bin/node"; return; fi
+	command -v node 2>/dev/null || true
+}
+
+resolve_pi_root() {
+	if [ -n "${XBJ_SESSION_PI_SDK:-}" ]; then
+		case "$XBJ_SESSION_PI_SDK" in
+			*/dist/index.js) echo "${XBJ_SESSION_PI_SDK%/dist/index.js}"; return ;;
+			*/dist/*.js) echo "${XBJ_SESSION_PI_SDK%%/dist/*}"; return ;;
+			*) if [ -d "$XBJ_SESSION_PI_SDK" ]; then echo "$XBJ_SESSION_PI_SDK"; return; fi ;;
+		esac
+	fi
+	for r in \
+		"$HOME/.local/lib/node_modules/@earendil-works/pi-coding-agent" \
+		"/usr/local/lib/node_modules/@earendil-works/pi-coding-agent" \
+		"/usr/lib/node_modules/@earendil-works/pi-coding-agent"; do
+		if [ -f "$r/dist/index.js" ]; then echo "$r"; return; fi
+	done
+	if command -v npm >/dev/null 2>&1; then
+		nr="$(npm root -g 2>/dev/null || true)"
+		if [ -n "$nr" ] && [ -f "$nr/@earendil-works/pi-coding-agent/dist/index.js" ]; then
+			echo "$nr/@earendil-works/pi-coding-agent"; return
+		fi
+	fi
+	oldifs=$IFS
+	IFS=:
+	for d in $PATH; do
+		f="$d/pi"
+		[ -f "$f" ] || continue
+		grep -q 'xbj-session pi wrapper' "$f" 2>/dev/null && continue
+		real="$(readlink -f "$f" 2>/dev/null || true)"
+		case "$real" in
+			*/@earendil-works/pi-coding-agent/dist/*)
+				echo "${real%%/dist/*}"; IFS=$oldifs; return ;;
+		esac
+	done
+	IFS=$oldifs
+}
+
+NODE="$(resolve_node)"
+if [ -z "$NODE" ]; then
+	echo "pi wrapper: 找不到 node（设 XBJ_SESSION_NODE 或检查 PATH）" >&2
+	exit 127
+fi
+NODE_DIR="${NODE%/*}"
+[ "$NODE_DIR" != "$NODE" ] && PATH="$NODE_DIR:$PATH"
+if [ -n "${XBJ_SESSION_PI_CLI:-}" ]; then
+	CLI="$XBJ_SESSION_PI_CLI"
+else
+	PI_ROOT="$(resolve_pi_root)"
+	if [ -n "$PI_ROOT" ] && [ -f "$PI_ROOT/dist/bundle/cli.js" ]; then
+		CLI="$PI_ROOT/dist/bundle/cli.js"
+	elif [ -n "$PI_ROOT" ] && [ -f "$PI_ROOT/dist/cli.js" ]; then
+		CLI="$PI_ROOT/dist/cli.js"
+	else
+		CLI=""
+	fi
+fi
+if [ -z "$CLI" ] || [ ! -f "$CLI" ]; then
+	echo "pi wrapper: 找不到 pi 入口（设 XBJ_SESSION_PI_SDK 指向 .../dist/index.js 或 XBJ_SESSION_PI_CLI 指向 dist/cli.js）" >&2
+	exit 127
+fi
+export PATH
+
+if [ -n "${XBJ_SESSION_PIBG:-}" ]; then PIBG="$XBJ_SESSION_PIBG"
+elif [ -x "$HOME/.local/bin/pibg" ]; then PIBG="$HOME/.local/bin/pibg"
+else PIBG="pibg"
+fi
 
 real_pi() {
 	# XBJ_SESSION_FG=1：标记「经 wrapper 前台直跑」——pibg 的前台占用检测
@@ -66,11 +154,11 @@ real_pi() {
 
 # pi attach <target>: re-attach; pi agents: session picker (list + pick)
 if [ "$1" = "agents" ]; then
-	exec pibg agents
+	exec "$PIBG" agents
 fi
 if [ "$1" = "attach" ]; then
 	shift
-	exec pibg attach "$@"
+	exec "$PIBG" attach "$@"
 fi
 
 # escape hatch: brokers and tools of the new (xbj-session) and legacy (zpi)
@@ -155,7 +243,7 @@ if [ -t 0 ] && [ -t 1 ]; then
 	# 注意：本函数自己的 $1.. 是拼好的 pibg argv（[子命令 … --] + 用户原始
 	# argv），回退要的是 -- 之后的原始 argv，先剥掉前缀。
 	run_pibg() {
-		pibg "$@"
+		"$PIBG" "$@"
 		rc=$?
 		if [ "$rc" -eq 75 ]; then
 			echo "pi: 托管拉起失败（pi 拒绝了参数？见上方 pibg 报错），回退前台直跑。" >&2

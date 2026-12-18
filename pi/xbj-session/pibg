@@ -113,6 +113,53 @@ def _die_code(msg: str, code: int) -> None:
     sys.exit(code)
 
 
+def _sdk_cli_path() -> str:
+    """真 pi 的 dist/cli.js（native attach / resume 客户端用；不能用 bundle 入口）。
+
+    路径解析不写死 ~/.local 布局：XBJ_SESSION_PI_CLI > XBJ_SESSION_PI_SDK 推导 >
+    ~/.local/lib/node_modules > /usr/local/lib/node_modules > /usr/lib/node_modules >
+    PATH 上其它 pi 启动器 realpath 反推 > npm root -g。
+    """
+    explicit = os.environ.get("XBJ_SESSION_PI_CLI")
+    if explicit:
+        return explicit
+    roots: list[str] = []
+    sdk = os.environ.get("XBJ_SESSION_PI_SDK")
+    if sdk:
+        sd = os.path.abspath(sdk)
+        if os.path.basename(sd) == "index.js" and os.path.basename(os.path.dirname(sd)) == "dist":
+            roots.append(os.path.dirname(os.path.dirname(sd)))
+        elif os.path.isdir(sd):
+            roots.append(sd)
+        elif os.path.basename(os.path.dirname(sd)) == "dist":
+            roots.append(os.path.dirname(os.path.dirname(sd)))
+    roots += [
+        os.path.join(HOME, ".local", "lib", "node_modules", "@earendil-works", "pi-coding-agent"),
+        "/usr/local/lib/node_modules/@earendil-works/pi-coding-agent",
+        "/usr/lib/node_modules/@earendil-works/pi-coding-agent",
+    ]
+    marker = "/@earendil-works/pi-coding-agent/dist/"
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        p = os.path.join(d, "pi")
+        if not os.path.isfile(p):
+            continue
+        real = os.path.realpath(p)
+        if marker in real:
+            roots.append(real.split(marker)[0] + "/@earendil-works/pi-coding-agent")
+    if shutil.which("npm"):
+        with contextlib.suppress(Exception):
+            nr = subprocess.check_output(
+                ["npm", "root", "-g"], stderr=subprocess.DEVNULL, text=True, timeout=5
+            ).strip()
+            if nr:
+                roots.append(os.path.join(nr, "@earendil-works", "pi-coding-agent"))
+    for r in roots:
+        cli = os.path.join(r, "dist", "cli.js")
+        if os.path.isfile(cli):
+            return cli
+    return os.path.join(roots[0], "dist", "cli.js")
+
+
 # ---------------------------------------------------------------------------
 # pi argv 片段解析（第 6 步：组合形状托管）
 #
@@ -1288,13 +1335,7 @@ def cmd_attach(rest: list[str]) -> None:
         for m in messages:
             argv += ["--message", m]
     else:
-        sdk_cli = os.environ.get("XBJ_SESSION_PI_CLI")
-        if not sdk_cli:
-            sdk_idx = os.environ.get(
-                "XBJ_SESSION_PI_SDK",
-                os.path.join(HOME, ".local/lib/node_modules/@earendil-works/pi-coding-agent/dist/index.js"),
-            )
-            sdk_cli = os.path.join(os.path.dirname(os.path.dirname(sdk_idx)), "dist", "cli.js")
+        sdk_cli = _sdk_cli_path()
         if not os.path.exists(sdk_cli):
             die(f"找不到真 pi 入口: {sdk_cli}（XBJ_SESSION_PI_CLI 可覆盖）")
         argv = [node, sdk_cli, "--no-session"]
@@ -1390,13 +1431,7 @@ def _native_handoff(words: list[str]) -> tuple[int, dict[str, Any] | None]:
     node = _node_bin()
     # SDK 入口解析同 cmd_attach（XBJ_SESSION_PI_CLI 是 node 可执行——parity
     # 用它给客户端补挂 fixture 扩展）
-    sdk_cli = os.environ.get("XBJ_SESSION_PI_CLI")
-    if not sdk_cli:
-        sdk_idx = os.environ.get(
-            "XBJ_SESSION_PI_SDK",
-            os.path.join(HOME, ".local/lib/node_modules/@earendil-works/pi-coding-agent/dist/index.js"),
-        )
-        sdk_cli = os.path.join(os.path.dirname(os.path.dirname(sdk_idx)), "dist", "cli.js")
+    sdk_cli = _sdk_cli_path()
     if not os.path.exists(sdk_cli):
         die(f"找不到真 pi 入口: {sdk_cli}（XBJ_SESSION_PI_CLI 可覆盖）")
     fd, out_path = tempfile.mkstemp(prefix="xbj-handoff-", suffix=".json")

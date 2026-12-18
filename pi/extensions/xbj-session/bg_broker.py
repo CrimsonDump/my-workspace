@@ -40,6 +40,7 @@ import json
 import os
 import select
 import selectors
+import shutil
 import signal
 import socket
 import subprocess
@@ -732,7 +733,17 @@ class Broker:
             pass
         os.makedirs(broker_dir(), exist_ok=True)
 
-        pi_bin = os.environ.get("XBJ_SESSION_PI_BIN") or os.path.join(HOME, ".local", "bin", "pi")
+        pi_bin = os.environ.get("XBJ_SESSION_PI_BIN")
+        if not pi_bin:
+            for cand in (
+                os.path.join(HOME, ".local", "bin", "pi"),
+                "/usr/local/bin/pi",
+            ):
+                if os.path.exists(cand) and os.access(cand, os.X_OK):
+                    pi_bin = cand
+                    break
+            else:
+                pi_bin = shutil.which("pi") or os.path.join(HOME, ".local", "bin", "pi")
         # --session-id <sid>（默认；桶内可按 id 找到）或 --session <path>
         # （pi --session <路径> 收编的会话：文件可能不在任何桶里，只能按路径开）
         if e.get("sessionPath"):

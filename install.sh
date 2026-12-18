@@ -74,18 +74,76 @@ ln -sfn "$REPO/pi/xbj-session/pibg" "$HOME/.local/bin/pibg" \
     && say "pibg：软链到 ~/.local/bin/pibg（CC 会话 / shell 向后台会话收发消息；扩展四工具也走它）" \
     || warn "pibg：软链到 ~/.local/bin 失败"
 # pi wrapper（socket 版启动器，第 4 步起裸交互默认 spawn broker + attach）：
-# 仅在本机布局满足其硬编码路径时安装；原启动器首次备份为 pi.fg-legacy
-# （已存在则不覆盖）
-if [ -x "$HOME/.local/pi-node/bin/node" ] && [ -f "$HOME/.local/lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js" ]; then
-    if [ -f "$HOME/.local/bin/pi" ] && [ ! -e "$HOME/.local/bin/pi.fg-legacy" ]; then
-        cp "$HOME/.local/bin/pi" "$HOME/.local/bin/pi.fg-legacy"
-        say "pi wrapper：原启动器已备份到 ~/.local/bin/pi.fg-legacy"
+# 兼容两种 pi 安装布局：
+#   a) 旧布局 ~/.local/pi-node/bin/node + ~/.local/lib/node_modules/...
+#   b) 系统级 npm 安装（node 在 PATH，pi 包在 /usr/lib/node_modules 等）
+# 装入 PATH 上当前生效的 pi 启动器位置（如 ~/.local/bin/pi 或 /usr/local/bin/pi），
+# 原启动器首次备份到同目录 pi.fg-legacy（已存在则不覆盖）；~/.local/bin/pi 保持
+# 兼容软链。pibg 同时软链到 wrapper 所在目录，~/.local/bin 不在 PATH 时 shell
+# 里也能直接敲 pibg。
+_pi_root_ok() { [ -f "$1/dist/index.js" ] && { [ -f "$1/dist/bundle/cli.js" ] || [ -f "$1/dist/cli.js" ]; }; }
+NODE_BIN=""
+if [ -x "$HOME/.local/pi-node/bin/node" ]; then NODE_BIN="$HOME/.local/pi-node/bin/node"
+elif command -v node >/dev/null 2>&1; then NODE_BIN="$(command -v node)"; fi
+PI_ROOT=""
+for r in \
+    "$HOME/.local/lib/node_modules/@earendil-works/pi-coding-agent" \
+    "/usr/local/lib/node_modules/@earendil-works/pi-coding-agent" \
+    "/usr/lib/node_modules/@earendil-works/pi-coding-agent"; do
+    if _pi_root_ok "$r"; then PI_ROOT="$r"; break; fi
+done
+if [ -z "$PI_ROOT" ] && command -v npm >/dev/null 2>&1; then
+    nr="$(npm root -g 2>/dev/null || true)"
+    if [ -n "$nr" ] && _pi_root_ok "$nr/@earendil-works/pi-coding-agent"; then
+        PI_ROOT="$nr/@earendil-works/pi-coding-agent"
     fi
-    install -m 755 "$REPO/pi/xbj-session/pi-wrapper" "$HOME/.local/bin/pi" \
-        && say "pi wrapper：已安装到 ~/.local/bin/pi（裸交互默认后台托管：spawn broker + attach，退出即走、会话照跑；XBJ_SESSION=0 前台直跑）" \
-        || warn "pi wrapper：安装失败"
+fi
+if [ -z "$PI_ROOT" ]; then
+    while IFS= read -r cand; do
+        real="$(readlink -f "$cand" 2>/dev/null || true)"
+        case "$real" in
+            */@earendil-works/pi-coding-agent/dist/*)
+                r="${real%%/dist/*}"
+                if _pi_root_ok "$r"; then PI_ROOT="$r"; break; fi ;;
+        esac
+    done < <(type -ap pi 2>/dev/null || true)
+fi
+is_repo_wrapper() { [ -f "$1" ] && grep -q 'xbj-session pi wrapper' "$1" 2>/dev/null; }
+ACTIVE_PI="$(command -v pi 2>/dev/null || true)"
+TARGET=""
+if [ -n "$ACTIVE_PI" ] && is_repo_wrapper "$ACTIVE_PI"; then
+    TARGET="$ACTIVE_PI"
+elif [ "$ACTIVE_PI" = "$HOME/.local/bin/pi" ]; then
+    TARGET="$ACTIVE_PI"
+elif [ -n "$ACTIVE_PI" ] && [ -f "$ACTIVE_PI" ] && [ ! -L "$ACTIVE_PI" ] && [ -w "$(dirname "$ACTIVE_PI")" ]; then
+    case "$ACTIVE_PI" in
+        /usr/bin/*|/bin/*) TARGET="$HOME/.local/bin/pi" ;;
+        *) TARGET="$ACTIVE_PI" ;;
+    esac
 else
-    warn "pi wrapper：本机无 ~/.local/pi-node/bin/node 或 pi bundle，跳过安装（注意 pibg 与 wrapper 须同为 socket 版）"
+    TARGET="$HOME/.local/bin/pi"
+fi
+if [ -n "$NODE_BIN" ] && [ -n "$PI_ROOT" ]; then
+    TDIR="$(dirname "$TARGET")"
+    mkdir -p "$TDIR"
+    if [ -e "$TARGET" ] && ! is_repo_wrapper "$TARGET" && [ ! -e "$TDIR/pi.fg-legacy" ]; then
+        cp -a "$TARGET" "$TDIR/pi.fg-legacy" \
+            && say "pi wrapper：原启动器已备份到 $TDIR/pi.fg-legacy（已存在则不覆盖）"
+    fi
+    rm -f "$TARGET"
+    install -m 755 "$REPO/pi/xbj-session/pi-wrapper" "$TARGET" \
+        && say "pi wrapper：已安装到 $TARGET（node=$NODE_BIN，pi=$PI_ROOT；裸交互默认后台托管：spawn broker + attach，退出即走、会话照跑；XBJ_SESSION=0 前台直跑）" \
+        || warn "pi wrapper：安装失败"
+    if [ "$TARGET" != "$HOME/.local/bin/pi" ] && [ ! -e "$HOME/.local/bin/pi" ]; then
+        ln -sfn "$TARGET" "$HOME/.local/bin/pi" \
+            && say "pi wrapper：兼容软链 ~/.local/bin/pi → $TARGET"
+    fi
+    if [ "$TDIR" != "$HOME/.local/bin" ] && [ -w "$TDIR" ]; then
+        ln -sfn "$REPO/pi/xbj-session/pibg" "$TDIR/pibg" \
+            && say "pibg：软链到 $TDIR/pibg（~/.local/bin 不在 PATH 时的 shell 入口）"
+    fi
+else
+    warn "pi wrapper：跳过安装（node=$NODE_BIN，pi 包=$PI_ROOT 未找到；注意 pibg 与 wrapper 须同为 socket 版）"
 fi
 
 # ---------- xbj-session：pi-bgd 中央协调器（cron 保活，flock 单例） ----------

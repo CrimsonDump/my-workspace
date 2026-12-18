@@ -82,7 +82,8 @@
   !cmd 非流式、cycleModel 反向、扩展自定义 footer/header/组件/快捷键）见
   `pi/docs/xbj-native-attach-plan.md` §三；`/export jsonl` 第 4 步改为客户端实现（内存
   sessionManager 走宿主同一段序列化代码，导出与原生字节同构）。
-- `pi/xbj-session/pi-wrapper` — `~/.local/bin/pi` 启动器（第 4 步定型，
+- `pi/xbj-session/pi-wrapper` — `pi` 启动器（安装到 PATH 上生效的 `pi` 位置）
+  （第 4 步定型，
   第 5 步补续会话，第 6 步组合形状）：裸交互 `pi [消息/flag]`
   （stdin/stdout 均为 tty）= `pibg new --attach` 拉 broker 会话（名字默认
   cwd 目录名，`-n` 可覆盖）+ attach 接管终端；**交互续会话也托管**：
@@ -207,13 +208,18 @@ config（`pibg` 首次运行生成，模板 `pi/xbj-session/config.template.json
   用它（pi 设 process.title 后 cmdline 里的 flag 不可见；broker 的 pi 带
   XBJ_SESSION_SESSION_ID 不会被误判）。
 - `XBJ_SESSION_BROKER_DIR`：socket/registry/config/logs 根目录（测试隔离）。
-- `XBJ_SESSION_PI_BIN`：broker 拉起的 pi 命令（默认 `~/.local/bin/pi` wrapper，
-  broker 带 `XBJ_SESSION=0` 让 wrapper 直通）。
+- `XBJ_SESSION_PI_BIN`：broker 拉起的 pi 命令（默认优先 `~/.local/bin/pi`
+  wrapper，缺失时 PATH 的 `pi`；broker 带 `XBJ_SESSION=0` 让 wrapper 直通）。
 - `XBJ_SESSION_PACKAGE_DIR`：pibg / pi-bgd 定位 bg_broker.py 用。
-- `XBJ_SESSION_PIBG`：扩展 index.ts 定位 pibg 用（默认 `~/.local/bin/pibg`，
+- `XBJ_SESSION_PIBG`：扩展 index.ts / wrapper 定位 pibg 用（默认 `~/.local/bin/pibg`，
   再退 PATH）。
-- `XBJ_SESSION_NODE`：attach 时用的 node（默认 `~/.local/pi-node/bin/node`）。
-- `XBJ_SESSION_PI_SDK`：attach-client 的宿主 SDK 入口（默认 dist/index.js）。
+- `XBJ_SESSION_NODE`：attach 时用的 node（默认 `~/.local/pi-node/bin/node`，
+  缺失退 PATH 的 node）。
+- `XBJ_SESSION_PI_SDK`：attach-client / wrapper 的宿主 SDK 入口（默认依次找
+  `~/.local/lib/node_modules`、`/usr/local/lib/node_modules`、`/usr/lib/node_modules`
+  及 PATH 上 pi 启动器反推）。
+- `XBJ_SESSION_PI_CLI`：native attach / resume 与 wrapper 直跑的 pi 入口覆盖。
+- `XBJ_SESSION_NO_IPV4=1`：wrapper 不注入 IPv4 优先的 NODE_OPTIONS。
 - broker 给 pi 子进程注入：`XBJ_SESSION_SESSION_ID` `XBJ_SESSION_PARENT_SID`
   （有才设）`XBJ_SESSION_DEPTH` `XBJ_SESSION=0` `XBJ_SESSION_BROKER_DIR`；
   `pibg attach` 给 attach 客户端注入 `XBJ_SESSION_SESSION_ID` /
@@ -222,9 +228,13 @@ config（`pibg` 首次运行生成，模板 `pi/xbj-session/config.template.json
 ## 安装状态（第 2 步起已装机，第 4 步补 pi-bgd）
 
 install.sh 的 xbj-session 段落：config 模板首装写入；`pibg` **软链**到
-`~/.local/bin/pibg`（改仓内代码即时生效）；`pi` wrapper 装为
-`~/.local/bin/pi`（原启动器备份 `pi.fg-legacy`，已存在不覆盖）；pi-bgd
-的 cron 保活行（每分钟，flock 单例，幂等不重复加）。**pibg 与 wrapper
+`~/.local/bin/pibg`（改仓内代码即时生效，另在 wrapper 所在目录放一份，
+`~/.local/bin` 不在 PATH 时 shell 也能直接敲）；`pi` wrapper 装到 PATH 上
+当前生效的 `pi` 启动器位置（`~/.local/bin/pi` 或系统级 `/usr/local/bin/pi`；
+原启动器首装备份为同目录 `pi.fg-legacy`，已存在不覆盖）；pi-bgd
+的 cron 保活行（每分钟，flock 单例，幂等不重复加）。node / pi 包路径不再
+写死 `~/.local` 布局：wrapper、pibg、bg_broker、attach-core 均支持旧
+`~/.local/pi-node` 与系统级 npm 安装两种布局。**pibg 与 wrapper
 必须同为 socket 版**：旧 zellij 托管 wrapper + 新 pibg 混装会在交互启动
 路径上挂掉（第 1 步踩过、第 2 步收口）。zpi 扩展已删除
 （2026-12-18，git 历史可考）。

@@ -37,9 +37,43 @@ function forensic(tag, extra = "") {
 	} catch {}
 }
 
-export const SDK_PATH =
-	process.env.XBJ_SESSION_PI_SDK ||
-	path.join(HOME, ".local/lib/node_modules/@earendil-works/pi-coding-agent/dist/index.js");
+function resolveSdkPath() {
+	if (process.env.XBJ_SESSION_PI_SDK) return process.env.XBJ_SESSION_PI_SDK;
+	const roots = [
+		path.join(HOME, ".local/lib/node_modules/@earendil-works/pi-coding-agent"),
+		"/usr/local/lib/node_modules/@earendil-works/pi-coding-agent",
+		"/usr/lib/node_modules/@earendil-works/pi-coding-agent",
+	];
+	const marker = "/@earendil-works/pi-coding-agent/dist/";
+	// 当前进程就是真 pi dist/cli.js（native attach / resume handoff）时，
+	// argv[1] 的 realpath 直接给出包根
+	let argv1 = "";
+	try {
+		argv1 = fs.realpathSync(process.argv[1] || "");
+	} catch {}
+	if (argv1.includes(marker)) {
+		roots.unshift(argv1.slice(0, argv1.indexOf(marker)) + "/@earendil-works/pi-coding-agent");
+	}
+	// PATH 上其它 pi 启动器（npm 全局软链）：wrapper 本身不是软链，跳过即可
+	for (const d of (process.env.PATH || "").split(path.delimiter)) {
+		if (!d) continue;
+		try {
+			const real = fs.realpathSync(path.join(d, "pi"));
+			if (real.includes(marker)) {
+				roots.push(real.slice(0, real.indexOf(marker)) + "/@earendil-works/pi-coding-agent");
+			}
+		} catch {}
+	}
+	for (const r of roots) {
+		try {
+			const idx = path.join(r, "dist", "index.js");
+			if (fs.existsSync(idx)) return idx;
+		} catch {}
+	}
+	return path.join(HOME, ".local/lib/node_modules/@earendil-works/pi-coding-agent/dist/index.js");
+}
+
+export const SDK_PATH = resolveSdkPath();
 
 
 export class RpcConnection {
