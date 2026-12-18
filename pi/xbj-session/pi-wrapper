@@ -36,7 +36,8 @@
 # 复刻（wrapper 只做「有没有透传类 flag + 哪类选择器」的标量分类）：
 #   - 纯/组合 -c/--continue、--session-id X（含 = 形式的便利写法）
 #     → pibg continue（cwd 最新会话；桶空 = 新开）
-#   - 纯/组合 -r/--resume → pibg resume（托管版全屏选择器）
+#   - 纯/组合 -r/--resume → pibg resume（起真 pi -r 跑**原生**会话选择器，
+#     扩展在 IM.run 前交接选定会话 → 托管 attach）
 #   - 纯/组合 --session <path|id> → pibg session（路径/精确/前缀解析；
 #     跨项目命中直接原目录续，不 fork——有意偏离）
 #   - 裸 pi（含 --model/-e/--thinking/--verbose/未知长 flag（扩展 flag，
@@ -173,8 +174,10 @@ if [ -t 0 ] && [ -t 1 ]; then
 		*c*|*I*|*E*) run_pibg continue -- "$@" ;;
 		*)
 			# 裸启动：flag（转发型 + 未知长 flag）与消息词全在片段里，
-			# pibg new 拆分（-n 提作登记名；flag → entry.piArgs）
-			run_pibg new --attach --name "$(basename "$PWD")" --cwd "$PWD" -- "$@" ;;
+			# pibg new 拆分（-n 提作登记名；flag → entry.piArgs）。不传 --name：
+			# 登记名落占位名（目录名）+ 首轮后模型自动总结改名（2026-12-18 用户定；
+			# 用户显式 -n 才是用户名，模型不覆盖）
+			run_pibg new --attach --cwd "$PWD" -- "$@" ;;
 	esac
 fi
 

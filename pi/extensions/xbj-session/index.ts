@@ -99,6 +99,27 @@ export default async function (pi: ExtensionAPI) {
 		return;
 	}
 
+	// `pi -r` 原生化（2026-12-18，用户定：原生的功能就用原生）：XBJ_SESSION_
+	// RESUME_OUT 存在 = 本进程是 pibg resume 起的真 pi -r 客户端。原生选择器
+	// 在 createSessionManager 里跑（本工厂之前的阶段），工厂在 IM 构造前装
+	// 交接 patch：IM.run 拿到原生选定的会话后把 {sid, sessionFile, cwd} 写
+	// 进交接文件干净退出，托管交给 pibg（ensure_hosted → attach）。不注册
+	// 四工具（本进程不跑会话，双载无意义）。
+	if (process.env.XBJ_SESSION_RESUME_OUT) {
+		const mod = (await import("./client/handoff.mjs")) as {
+			installResumeHandoff: () => Promise<void>;
+		};
+		// 安装失败宁可响亮死掉也不静默前台裸跑（托管承诺不能无声失效）。
+		// 此时选择器已跑完（工厂在它之后），exit(1) 用户重跑即可。
+		try {
+			await mod.installResumeHandoff();
+		} catch (err) {
+			console.error("handoff: 交接安装失败，中止（不静默前台跑）:", err instanceof Error ? err.stack : err);
+			process.exit(1);
+		}
+		return;
+	}
+
 	// 触发规则写进 description（自定义开头启用后 pi 不再生成 <tools>/<rules> 段，
 	// promptSnippet/promptGuidelines 模型看不到——2026-12-16 用户定）；会话名 /
 	// 深度上限 / 唤醒语义在结果与拒绝错误里按次交付

@@ -24,8 +24,9 @@
    │    （InteractiveMode + RemoteRuntime，退出即走、会话照跑）
    ├── pi wrapper 默认化 ✅：裸交互 `pi [消息]` = spawn broker + 立即 attach；
    │    交互续会话 pi -c / --session-id X / -r（--resume）同走托管（第 5 步 +
-   │    r-fix：在册活着直接进 / 不在册 adopt / 已停唤醒，绝不双开；-r 用自
-   │    家选择器列 cwd 会话 + 托管三态，见 resume-view）
+   │    r-fix：在册活着直接进 / 不在册 adopt / 已停唤醒，绝不双开；-r 起
+   │    真 pi 跑**原生**选择器 + 扩展 handoff 交接，2026-12-18 用户定
+   │    「原生的功能就用原生」——不手搓选择器）
    │    （zellij 内外任何 tty 同一行为；逃生口 XBJ_SESSION=0 / 旧名 PI_BG=0）
    └── pi-bgd 中央协调器 ✅：cron 保活 + flock 单例，对账 / idle 停止 /
         stopped 过期除名（协调器非单点：它死了会话照跑，重启对账自愈）
@@ -86,9 +87,12 @@
   `pi -c`/`--session-id X`（含 `--session-id=` 便利形式）→ `pibg continue`
   （`-c` 解析当前 cwd 最新会话，规则与原生 findMostRecentSession 一致：
   cwd 桶 mtime 最新的有效 header；桶空 = 新开）；`pi -r`/`--resume`
-  （r-fix）→ `pibg resume`：全屏选择器（`resume-view.mjs`）列当前 cwd 桶
-  的会话（mtime 降序，同原生 current-folder 规则），托管三态标注
-  （● 运行中 / ○ 已停 / · 不在册），选中 → ensure_hosted → attach；
+  （r-native，2026-12-18）→ `pibg resume`：起**真 pi**（`dist/cli.js -r`，
+  片段 flag 原样透传——原生校验/报错/组合优先级）跑**原生**会话选择器
+  （SessionSelectorComponent：搜索 / `re:` 正则 / "短语"精确 / Tab 切
+  Current Folder ↔ All / 排序 / 改名 / 删除，与原生 pi -r 同一代码路径），
+  扩展在客户端进程内于 IM.run 前交接（`client/handoff.mjs`，写
+  XBJ_SESSION_RESUME_OUT 后干净退出）→ pibg ensure_hosted → attach；
   `pi --session <path|id>`（第 6 步收编）→ `pibg session`：路径 / 精确 /
   前缀 id 解析（当前桶→全局），broker 用 `--session <path>` 开文件
   （桶外路径也行）。**组合形状（第 6 步）不再透传**：选择器与转发型
@@ -108,10 +112,12 @@
 - `pi/xbj-session/pi-bgd` — 中央协调器（cron 保活，flock 单例）：
   `watch` 常驻轮询（周期 = config 的 checkIntervalMinutes，下限 30s）、
   `reconcile` 单轮、`status` 概况。核心全在 bg_broker.reconcile_registry。
-- `pi/xbj-session/resume-view.mjs` — `pi -r` / `pibg resume` 的全屏选择器
-  （r-fix）：纯 UI，零生命周期逻辑——行数据由 pibg 临时文件传入，选中
-  sid 写回另一个临时文件（tty 不落机器可读输出）；↑↓/jk 移动、Enter
-  恢复、q/Esc/Ctrl+C 退出；键解码沿用 agents-view 的合并 chunk 结论。
+- `pi/extensions/xbj-session/client/handoff.mjs` — `pi -r` 原生化的交接
+  patch（r-native）：真 pi -r 客户端里 IM.run 前把原生选定会话的
+  {sid, sessionFile, cwd} 写进 XBJ_SESSION_RESUME_OUT 后干净退出（选择器
+  已恢复终端、IM 未 init 无 TUI/信号处理器，退出点零残留）；托管交给
+  pibg。resume-view.mjs（r-fix 的手搓选择器）已删除——2026-12-18 用户定
+  「原生的功能就用原生，不要模仿」。
 - `pi/xbj-session/config.template.json` — 首装写入 `~/.pi/agent/xbj-session/config.json`。
 
 ## 工具（所有会话可用，包括后台子会话自己）
@@ -282,13 +288,18 @@ broker 重启 pi 用同一 argv、后续 `pi attach` / `pibg send` 唤醒沿用�
 
 ## 已知边界（后续步骤处理）
 
-- **`pi -r/--resume` 托管选择器（r-fix 已实现）**：原生选择器不感知托管态、
-  选完走前台直跑（会话落在托管外）——r-fix 起纯形状 `-r` 走 `pibg resume`：
-  自家选择器（`resume-view.mjs`）列 cwd 桶会话 + 托管三态，选中经
-  ensure_hosted 托管 attach。原生选择器的 All 范围（全机 sessions）、改名 /
-  删除等能力不在其中（做减法：恢复场景用 pi agents / pibg 覆盖）；组合
-  形状（`pi -r --model x`）第 6 步起同 continue 一样托管（flag 经
-  entry.piArgs 转发）。
+- **`pi -r/--resume`（r-native 已实现，2026-12-18）**：r-fix 时代的手搓
+  选择器（resume-view.mjs，含托管三态标注）已删——用户定「原生的功能就
+  用原生」。现在 `pibg resume` 起真 pi -r：原生选择器（搜索 / All 范围 /
+  改名 / 删除全在，且跨项目会话按原目录收编托管），选完扩展 handoff 交接
+  → ensure_hosted → attach。**代价：托管三态标注（● 运行中 / ○ 已停 /
+  · 不在册）不再显示**——原生选择器没有这列，往原生组件里塞列 = 又一次
+  模仿；活会话状态看 `pi agents`，在册全量看 `pibg list`。--no-extensions
+  拒进（交接依赖扩展加载，否则会静默前台裸跑；纯净原生跑用
+  XBJ_SESSION=0 pi -r）；非 tty die（原生 -r 同样需要终端）；组合形状
+  （`pi -r --model x`）同 continue 一样托管（flag 经 entry.piArgs 转发，
+  客户端侧原生校验一遍、host 侧生效）；`-n/--name` 由客户端原生落盘
+  （appendSessionInfo），不进 piArgs 防二次追加。
 - **`pi --session <id|path>`（第 6 步已收编，残留偏离见下）**：路径 /
   精确 / 前缀 id 解析复刻原生 resolveSessionPath 的本地子集；**跨项目
   （global）命中的口径与原生不同**——原生会交互确认「fork 到当前目录」，

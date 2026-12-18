@@ -122,31 +122,41 @@
 3. **parent 回报约定移出插件**：插件只在 registry 记 parent sid（让 send_msg(target="parent") 可解析），**不再自动往任务尾部追加任何回报话术**——怎么让子会话回报是派活方 prompt 自己的事。
 4. **架构澄清为中央协调**：`pi-bgd`（cron 保活，zcc watcher 同款）做中央协调器——对账 registry↔socket、idle 停止、按需唤醒；每会话 broker 仍独立持有子进程（pi-bgd 死了会话照跑，重启后对账自愈）。比「单进程攥着全部会话管道」多一层容错：协调器不是单点故障。
 
-## r-fix：`pi -r` 托管化（2026-12-17 下午，会话 xbj-r-fix）
+## r-fix → r-native：`pi -r` 托管化 → 原生化（2026-12-17 / 12-18）
 
-用户报「pi -r 拿到的会话不符合要求」——原生选择器不感知托管态、选完走前台直跑，
-会话落在托管外，违反「所有交互会话默认后台托管」。
+r-fix（12-17，会话 xbj-r-fix）：用户报「pi -r 拿到的会话不符合要求」——原生
+选择器选完走前台直跑，会话落在托管外。当时做法：wrapper 纯形状 `-r` →
+`pibg resume` + 手搓选择器 `resume-view.mjs`（列 cwd 桶 + 托管三态）。
 
-- wrapper：纯形状 `pi -r`/`--resume`[+消息]（tty 下、无其他 flag）→
-  `pibg resume`（组合形状 / 非 tty / 逃生口 / 托管内仍透传原生，同 -c 规则）
-- pibg：`resume [msgs…]`——`resume_rows()` 列当前 cwd 桶的会话（mtime 降序 +
-  header 校验，同原生 SessionManager.list 的 current-folder 规则；上限 200
-  行），托管三态标注：● 运行中（在册且探活应答）/ ○ 已停（在册已停，或 live
-  标记但 socket 已死——等价已停）/ · 不在册；选中 → `ensure_hosted` →
-  attach（pi -c 同款语义，绝不双开），剩余词作初始消息（原生 `pi -r <msgs>`
-  同形）；非 tty 退化为文本列表；空桶 = 空列表（原生 -r 不新建会话，开新走
-  裸 pi / pi -c）
-- 新文件 `pi/xbj-session/resume-view.mjs`：纯 UI 选择器（零生命周期逻辑），
-  数据进 / 选中出都走 pibg 的临时文件（argv/env 不背 JSON，tty 不落机器可
-  读输出）；↑↓/jk 移动、Enter 恢复、q/Esc/Ctrl+C 退出（pibg 静默退出 0，
-  同原生「No session selected」）；键解码沿用 agents-view 的结论（合并 chunk
-  逐键拆、CSI/SS3/Alt 处理）
-- 测试：`/tmp/xbjs-t6/`（PI_CODING_AGENT_DIR + XBJ_SESSION_BROKER_DIR 双隔离，
-  真 LLM 恰 1 条造会话文件）：T1 路由矩阵 6/6（纯形状接管；组合形状 /
-  非 tty / 逃生口透传原生，与原生行为逐项对齐）、T2 选择器三态 + 收编唤醒
-  8/8、T3 真会话文件端到端 7/7（选择 → ensure_hosted → attach 历史可见、
-  registry live、会话文件无分叉）；真实 ~/.pi/agent/xbj-session 全程未动
-  （隔离目录零污染，registry md5 前后一致）
+r-native（12-18，用户在 my-workspace 会话定调）：**「我不要你模仿一个乞丐，
+我要你原生的功能就用原生」**——手搓选择器是对 attach 时代已否决的「模仿」
+路线的重蹈。删除 resume-view.mjs，改为：
+
+- `pibg resume`：起**真 pi**（`dist/cli.js -r`，片段 flag 原样透传——原生
+  校验、原生报错、原生组合优先级）跑**原生**会话选择器
+  （SessionSelectorComponent：搜索 / `re:` 正则 / "短语"精确 / Tab 切
+  Current Folder ↔ All / 排序 / 改名 / 删除，与原生 pi -r 同一代码路径）
+- 扩展进程内交接 `pi/extensions/xbj-session/client/handoff.mjs`
+  （XBJ_SESSION_RESUME_OUT）：选择器在 main.js createSessionManager（:610）
+  跑完，扩展工厂在 IM 构造前装 patch；IM.run() 开头（init 之前——无 TUI、
+  无信号处理器、终端已被选择器恢复）把原生选定会话的 {sid, sessionFile,
+  cwd} 写进交接文件后 exit(0)。交接是**选择器无关**的：-r 选中的、--session
+  指到的，都是「IM 即将本地运行的那个会话」
+- pibg 读交接 → `ensure_hosted`（cwd/sessionPath 用交接值——跨项目会话
+  在 All 页签选中的按原目录收编）→ attach（native takeover 客户端）。
+  未选（q/Esc/Ctrl+C）= 原生「No session selected」退 0（原生在
+  createSessionManager 里就 exit(0)，扩展都没加载，天然零副作用）
+- 边界：`-n/--name` 客户端原生落盘（appendSessionInfo），piArgs 不再带
+  （防 host 唤醒二次追加）；--no-extensions 拒进（交接依赖扩展加载，否则
+  IM 静默前台裸跑）；非 tty die（原生 -r 同样需要终端）；**托管三态标注
+  （● 运行中 / ○ 已停 / · 不在册）不再显示**——原生选择器没有这列，往里
+  塞列 = 又一次模仿；活会话看 `pi agents`，在册全量看 `pibg list`
+- 测试：parity 新增 arm-D（run_parity.py，fake provider 零额度）：d1 搜索+
+  Enter → 托管 attach（历史可见 + registry live）、d2 Esc 取消 = 原生
+  「No session selected」退 0 + 全部会话文件零写入（handoff 退出点不写盘
+  的实证）、d4 跨项目（All 页签选别的 cwd 的未托管会话 → 原目录收编）、
+  d5 非 tty die；全量四臂 63/63，真 `pi -r`（wrapper 路由）E2E 隔离环境
+  验证通过
 
 ## 第 6 步：组合形状也走托管（2026-12-17 晚，本会话）
 

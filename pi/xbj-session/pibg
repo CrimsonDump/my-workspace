@@ -48,11 +48,13 @@ Usage:
                                           #   原始 argv 片段（组合形状）：flag 透传给
                                           #   spawn 的 pi（--model/-e/--thinking/…），
                                           #   消息词作初始 prompt，选择器 flag 吃掉
-    pibg resume [--] [pi-args…]            # pi -r / --resume 的托管续会话：全屏选择器
-                                          #   列出当前 cwd 的会话（含托管状态：运行中 /
-                                          #   已停 / 不在册），选中 → ensure_hosted →
-                                          #   attach（同 continue 语义）；非 tty 列文本
-                                          #   表；pi-args 片段同 continue
+    pibg resume [--] [pi-args…]            # pi -r / --resume 的托管续会话：起真 pi
+                                          #   （dist/cli.js -r）跑**原生**会话选择器（与
+                                          #   原生 pi -r 同一代码路径：搜索 / re: 正则 /
+                                          #   Tab 全部会话 / 改名 / 删除），扩展在 IM.run
+                                          #   前交接选定会话 → ensure_hosted → attach（同
+                                          #   continue 语义）；未选 = 原生「No session
+                                          #   selected」退 0；非 tty 需要 tty（同原生）
     pibg session [--] --session <p|i> …    # pi --session <path|id> 的托管版：按路径 /
                                           #   精确 id / 前缀 id 解析（当前桶→全局，全局
                                           #   匹配直接原目录续，不 fork——有意偏离）；
@@ -1282,7 +1284,7 @@ def cmd_agents(rest: list[str]) -> None:
 
 
 def _node_bin() -> str:
-    """attach-client / agents-view / resume-view 共用的 node 解析。"""
+    """attach / agents-view / resume 客户端共用的 node 解析。"""
     node = os.environ.get("XBJ_SESSION_NODE") or os.path.join(HOME, ".local", "pi-node", "bin", "node")
     if not os.path.exists(node):
         found = shutil.which("node")
@@ -1292,110 +1294,102 @@ def _node_bin() -> str:
     return node
 
 
-def resume_rows(cwd: str, session_dir: str | None = None) -> list[dict[str, Any]]:
-    """当前 cwd 桶（--session-dir 时该目录顶层）的会话行（resume 选择器的
-    数据源）：.jsonl 按 mtime 降序 +
-    header 校验（原生 SessionManager.list 的 current-folder 同规则，不过滤
-    header.cwd——桶本身就是这个 cwd 的）。托管状态三态：live（在册且探活
-    应答）/ stopped（在册已停，或 live 标记但 socket 已死——等价已停，
-    ensure_hosted 会唤醒）/ none（不在册：前台会话或从未托管，ensure_hosted
-    会收编）。会话名取 -n/--name 写进文件头的 session_info（无则用 sid）。
-    上限 200 条（选择器一屏用不了更多；防 argv/env 超限）。"""
-    d = bucket_dir_for(cwd, session_dir)
-    reg = bg.load_registry()
-    by_sid = {e.get("sessionId"): e for e in reg if e.get("sessionId") and not e.get("closedAt")}
-    try:
-        files = [(os.stat(os.path.join(d, fn)).st_mtime, fn) for fn in os.listdir(d) if fn.endswith(".jsonl")]
-    except OSError:
-        return []
-    rows: list[dict[str, Any]] = []
-    for _mtime, fn in sorted(files, reverse=True):
-        p = os.path.join(d, fn)
-        h = read_session_header(p)
-        if h is None:
-            continue  # 无效 header：同原生 discovery，跳过
-        sid = str(h.get("id") or "") or str(sid_of_filename(fn) or "")
-        if not sid:
-            continue
-        e = by_sid.get(sid)
-        if e is None:
-            state = "none"
-        elif e.get("stoppedAt"):
-            state = "stopped"
-        elif probe(e) is not None:
-            state = "live"
-        else:
-            state = "stopped"  # live 标记但 socket 已死：对用户等价已停（Enter 会唤醒）
-        rows.append(
-            {
-                "sid": sid,
-                "name": read_session_name(p) or sid,
-                "mtimeMs": int(_mtime * 1000),
-                "state": state,
-            }
-        )
-        if len(rows) >= 200:
-            break
-    return rows
-
-
 def cmd_resume(rest: list[str]) -> None:
-    """pi -r / --resume 的托管续会话：全屏选择器（resume-view.mjs）列出当前
-    cwd 的会话（含托管状态），选中 → ensure_hosted → attach（pi -c 同款语义；
-    pi-args 片段同 continue——flag 透传、消息作初始 prompt）。非 tty 退化为
-    文本列表。桶空 = 空列表（原生 -r 不新建会话；开新走裸 pi / pi -c）。
-    选择器退出（q/Esc/Ctrl+C）= 原生的「No session selected」，安静退出 0。"""
-    _args, words = parse_opts(rest, [], flags=[])
-    pi_args, messages, ex = parse_pi_fragment(words)
-    session_dir = ex.get("session_dir")
-    if ex.get("sid") or ex.get("session"):
-        die("resume 的片段里不该有 --session-id / --session（原生会报冲突）；选会话是选择器的事")
-    cwd = os.getcwd()
-    rows = resume_rows(cwd, session_dir)
-    tag = {"live": "● 运行中", "stopped": "○ 已停", "none": "· 不在册"}
+    """pi -r / --resume 的托管续会话（2026-12-18 原生化，用户定：原生的功能
+    就用原生，不再手搓选择器）：起**真 pi**（dist/cli.js -r …，片段 flag
+    原样透传——原生校验、原生报错、原生组合优先级）跑原生会话选择器
+    （SessionSelectorComponent：搜索 / re: 正则 / "短语"精确 / Tab 切
+    Current Folder ↔ All / 排序 / 改名 / 删除，与原生 pi -r 同一代码路径）。
+    xbj-session 扩展在客户端进程内于 IM.run 前交接（client/handoff.mjs）：
+    选定会话的 {sid, sessionFile, cwd} 写进 XBJ_SESSION_RESUME_OUT 后干净
+    退出；pibg 读到 → ensure_hosted → attach（pi -c 同款语义，绝不双开）。
+    未选（q/Esc/Ctrl+C）= 原生「No session selected」，安静退出 0。
+    -n/--name 由客户端原生落盘（main.js appendSessionInfo），不进 piArgs
+    （防 host 重启时二次追加）；跨项目会话（All 页签选的）按交接的 cwd/
+    sessionPath 在原目录收编。--no-extensions 拒绝（交接依赖扩展加载，
+    否则会静默前台裸跑）；非 tty = die（原生 -r 同样是全屏 TUI）。"""
     if not sys.stdin.isatty() or not sys.stdout.isatty():
-        if not rows:
-            print(f"当前目录（{cwd}）没有 pi 会话。开新的：裸 pi / pi -c。")
-            return
-        print(f"当前目录（{cwd}）的 pi 会话（选择器需 tty；恢复：pi attach <sid> / pibg continue --sid <sid>）：")
-        for r in rows:
-            print(f"  {tag.get(r['state'], '?')}  {r['name']}  {fmt_idle(r['mtimeMs'])}  {r['sid']}")
-        return
+        die(
+            "resume 选择器需要 tty（原生 pi -r 同样是全屏 TUI）；"
+            "非交互场景：pibg list 查、pibg attach <name> 进、pibg continue --sid <sid> 续"
+        )
+    _args, words = parse_opts(rest, [], flags=[])
+    pi_args, messages, ex = parse_pi_fragment(words, strip_name=True)
+    session_dir = ex.get("session_dir")
+    # 交接依赖扩展加载：--no-extensions 下客户端不会装 handoff，IM 会静默
+    # 前台裸跑（托管承诺无声失效）——响亮拒绝，指路逃生口
+    if any(w in ("--no-extensions", "-ne") for w in words):
+        die("--no-extensions 不进 resume 托管（托管交接依赖 xbj-session 扩展加载）；要纯净原生跑：XBJ_SESSION=0 pi -r")
+    # 客户端 argv：原始片段原样给真 pi（含 -r；组合 flag 的校验/报错/优先级
+    # 全由原生处理）。无任何选择器时补 -r（保住 pibg resume 的契约；
+    # wrapper 路径总是带 -r，这只兜直用 pibg 的形状）
+    selectors = ("-r", "--resume", "-c", "--continue", "--session", "--session-id")
+    if not any(
+        w in selectors or (w.startswith("--session-id=") and w != "--session-id=")
+        for w in words
+    ):
+        words = ["-r", *words]
     node = _node_bin()
-    picker = os.path.join(_here, "resume-view.mjs")
-    if not os.path.exists(picker):
-        die(f"找不到 resume 选择器: {picker}")
-    # 数据进 / 结果出都走临时文件：rows JSON 不进 argv/env（长度与转义），
-    # 选中的 sid 不打到 tty（屏幕上只有人读的内容）
-    fd, rows_path = tempfile.mkstemp(prefix="xbj-resume-rows-", suffix=".json")
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(rows, f, ensure_ascii=False)
-    fd, out_path = tempfile.mkstemp(prefix="xbj-resume-out-", suffix=".txt")
+    # SDK 入口解析同 cmd_attach（XBJ_SESSION_PI_CLI 是 node 可执行——parity
+    # 用它给客户端补挂 fixture 扩展）
+    sdk_cli = os.environ.get("XBJ_SESSION_PI_CLI")
+    if not sdk_cli:
+        sdk_idx = os.environ.get(
+            "XBJ_SESSION_PI_SDK",
+            os.path.join(HOME, ".local/lib/node_modules/@earendil-works/pi-coding-agent/dist/index.js"),
+        )
+        sdk_cli = os.path.join(os.path.dirname(os.path.dirname(sdk_idx)), "dist", "cli.js")
+    if not os.path.exists(sdk_cli):
+        die(f"找不到真 pi 入口: {sdk_cli}（XBJ_SESSION_PI_CLI 可覆盖）")
+    # 交接文件：预占名后删掉，客户端 wx 创建（存在即异常，防串场）
+    fd, out_path = tempfile.mkstemp(prefix="xbj-resume-handoff-", suffix=".json")
     os.close(fd)
+    with contextlib.suppress(OSError):
+        os.unlink(out_path)
     env = dict(os.environ)
-    env["XBJ_RESUME_ROWS"] = rows_path
-    env["XBJ_RESUME_OUT"] = out_path
-    env["XBJ_RESUME_CWD"] = cwd
-    # 同 cmd_attach：无网机器上 node 的更新检查 fetch 会挂死（glibc DNS ~20s）
+    env["XBJ_SESSION_RESUME_OUT"] = out_path
+    # 清掉可能继承的 attach/托管身份：在 attach 客户端里直跑 pibg resume 时
+    # XBJ_SESSION_ATTACH_SOCKET 会让扩展走 takeover 分支而不是 handoff；
+    # XBJ_SESSION_SESSION_ID 是宿主身份，选择器客户端不是会话成员
+    for k in (
+        "XBJ_SESSION_ATTACH_SOCKET",
+        "XBJ_SESSION_ATTACH_SID",
+        "XBJ_SESSION_ATTACH_NAME",
+        "XBJ_SESSION_ATTACH_MESSAGES",
+        "XBJ_SESSION_SESSION_ID",
+    ):
+        env.pop(k, None)
+    # 同 cmd_attach：无网机器上更新检查 fetch 会挂死（glibc DNS ~20s）
     if not env.get("PI_OFFLINE"):
         env["PI_OFFLINE"] = "1"
     try:
-        p = subprocess.run([node, picker], env=env)
-    finally:
+        p = subprocess.run([node, sdk_cli, *words], env=env)
+    except KeyboardInterrupt:
+        # Ctrl+C 打到整个前台进程组：原生选择器的 Ctrl+C 语义 = 未选退出 0
+        # （客户端先退，这里静默同语义收尾）
         with contextlib.suppress(OSError):
-            os.unlink(rows_path)
-    sid = ""
+            os.unlink(out_path)
+        return
+    rc = p.returncode
+    handoff: dict[str, Any] | None = None
     try:
         with open(out_path, encoding="utf-8") as f:
-            sid = f.read().strip()
-    except OSError:
+            handoff = json.load(f)
+    except (OSError, ValueError):
         pass
     finally:
         with contextlib.suppress(OSError):
             os.unlink(out_path)
-    if p.returncode != 0 or not sid:
-        return  # 未选：安静退出（原生同款）
-    e = ensure_hosted(sid, cwd=cwd, session_dir=session_dir, pi_args=pi_args or None)
+    if rc != 0:
+        sys.exit(rc)  # 原生报错（flag/模型等）已由客户端打印，退出码透传
+    sid = str((handoff or {}).get("sid") or "")
+    if not sid:
+        return  # 未选：原生已打「No session selected」，安静退出 0（同原生）
+    if not VALID_SID_RE.match(sid):
+        die(f"交接得到无效会话 id '{sid}'")
+    cwd = str(handoff.get("cwd") or os.getcwd())
+    session_path = str(handoff.get("sessionFile") or "") or None
+    e = ensure_hosted(sid, cwd=cwd, session_dir=session_dir, pi_args=pi_args or None, session_path=session_path)
     # attach 自己会再 ensure 一次（活的会话 = 毫秒级 probe）；messages 作初始消息
     cmd_attach([e["sessionId"], *messages])
 

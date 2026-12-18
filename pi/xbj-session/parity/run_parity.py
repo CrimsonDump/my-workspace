@@ -923,10 +923,225 @@ def run_arm_c(agent, broker, wd, logs, res: Results, only=None):
 
 
 # ---------------------------------------------------------------------------
+# arm-D：pi -r 原生化（pibg resume → 真 pi -r 原生选择器 → 交接 → 托管 attach）
+# ---------------------------------------------------------------------------
+
+def _scan_session_files(agent: str):
+    """agent/sessions 下全部 .jsonl：{路径: header dict}（header 首行 JSON）。"""
+    out = {}
+    root = os.path.join(agent, "sessions")
+    for bucket in sorted(os.listdir(root)):
+        bd = os.path.join(root, bucket)
+        if not os.path.isdir(bd):
+            continue
+        for fn in sorted(os.listdir(bd)):
+            if not fn.endswith(".jsonl"):
+                continue
+            fp = os.path.join(bd, fn)
+            try:
+                with open(fp, encoding="utf-8") as f:
+                    h = json.loads(f.readline())
+                out[fp] = h
+            except (OSError, ValueError):
+                pass
+    return out
+
+
+def _all_session_files(agent: str):
+    """agent/sessions 下全部 .jsonl 路径集合（零写入断言用：改动面覆盖全桶，
+    不逐桶猜 slug）。"""
+    root = os.path.join(agent, "sessions")
+    files = set()
+    for bucket in os.listdir(root):
+        bd = os.path.join(root, bucket)
+        if not os.path.isdir(bd):
+            continue
+        for fn in os.listdir(bd):
+            if fn.endswith(".jsonl"):
+                files.add(os.path.join(bd, fn))
+    return files
+
+
+def _file_hashes(paths):
+    import hashlib
+    out = {}
+    for fp in paths:
+        try:
+            out[fp] = hashlib.md5(open(fp, "rb").read()).hexdigest()
+        except OSError:
+            out[fp] = None
+    return out
+
+
+def run_arm_d(agent, broker, wd, logs, res: Results, only=None):
+    """pi -r 原生化验收（2026-12-18）：pibg resume 起真 pi -r——原生
+    SessionSelectorComponent（搜索 / Tab 全部会话 / Esc 取消）与原生 pi -r
+    同一代码路径；选完经扩展 handoff 交接 → ensure_hosted → attach。
+
+    d1 搜索+Enter 选会话 → 托管 attach（历史可见 + registry live）
+    d2 Esc 取消 = 原生「No session selected」退 0 + 全部会话文件零写入
+    d4 跨项目：All 页签选别的 cwd 的未托管会话 → 在原目录收编托管
+    d5 非 tty：die 指路（原生 -r 同样需要终端）
+    """
+    env = base_env(agent, broker)
+    env["XBJ_SESSION_NODE"] = NODE
+    env["XBJ_SESSION_PI_BIN"] = FX_HOST_BIN  # host 补挂 fixture（同 arm-B）
+    env["XBJ_SESSION_PI_CLI"] = os.path.join(HERE, "fixtures", "pi-cli-fx.mjs")
+    wd2 = os.path.join(os.path.dirname(wd), "wd2")
+
+    def want(case):
+        return only is None or case in only
+
+    # d0 造料：parity-d1（wd 桶，先停——picker 要的是会话文件，不是活宿主）
+    print("\n[arm-D pi -r 原生] pibg new parity-d1（cwd=%s）" % wd)
+    r = run([PIBG, "new", "--brief", "--name", "parity-d1", "--cwd", wd, "--", "D1MARK"],
+            env=env, cwd=wd, check=False)
+    if r.returncode != 0:
+        res.check("d0-setup", False, f"pibg new 失败: {r.stderr.strip()[:200]}")
+        return
+    reg = json.load(open(os.path.join(broker, "registry.json")))
+    e1 = next(x for x in reg if x.get("name") == "parity-d1")
+    sid1 = e1["sessionId"]
+    f1 = None
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        for fp, h in _scan_session_files(agent).items():
+            if h.get("id") == sid1:
+                f1 = fp
+                break
+        if f1 and "收到" in open(f1, encoding="utf-8").read():
+            break
+        time.sleep(0.5)
+    run([PIBG, "stop", "parity-d1"], env=env, cwd=wd, check=False, timeout=30)
+    if f1 is None:
+        res.check("d0-setup", False, "parity-d1 会话文件未找到")
+        return
+    res.check("d0-setup", True)
+
+    # d2 Esc 取消（先跑：此刻没有任何活宿主，零写入证明最有说服力）
+    if want("d2-cancel"):
+        before = _file_hashes(_all_session_files(agent))
+        s = PtySession([PIBG, "resume"], cwd=wd, env=env, name="armD-d2",
+                       log_path=os.path.join(logs, "armD-d2.ansi"))
+        try:
+            ok_picker = s.wait_for("Resume Session (Current Folder)", timeout=60)
+            ok_row = s.wait_for("parity-d1", timeout=20) if ok_picker else False
+            if ok_row:
+                s.keys(b"\x1b")  # Esc = 原生 tui.select.cancel
+                ok_none = s.wait_for("No session selected", timeout=10)
+            else:
+                ok_none = False
+            ok_exit = s.exited(timeout=8)
+            after = _file_hashes(_all_session_files(agent))
+            no_write = before == after
+            res.check("d2-cancel", ok_picker and ok_row and ok_none and ok_exit and no_write,
+                      f"原生选择器={ok_picker} 行可见={ok_row} No session selected={ok_none} "
+                      f"退0={ok_exit} 会话文件零写入={no_write}")
+        finally:
+            s.close()
+
+    # d1 搜索 + Enter → 交接 → 托管 attach（历史可见 + registry live）
+    if want("d1-pick-hosted"):
+        s = PtySession([PIBG, "resume"], cwd=wd, env=env, name="armD-d1",
+                       log_path=os.path.join(logs, "armD-d1.ansi"))
+        try:
+            ok_picker = s.wait_for("Resume Session (Current Folder)", timeout=60)
+            ok_row = s.wait_for("parity-d1", timeout=20) if ok_picker else False
+            if ok_row:
+                s.type_text("D1MARK")  # 原生搜索：按消息文本过滤到唯一行
+                time.sleep(0.8)
+                s.keys(b"\r")
+            ok_attach = s.wait_for("← agents", timeout=90) if ok_row else False
+            ok_hist = s.wait_for("D1MARK", timeout=60) if ok_attach else False
+            reg = json.load(open(os.path.join(broker, "registry.json")))
+            e = next((x for x in reg if x.get("sessionId") == sid1), None)
+            ok_live = bool(e) and not e.get("stoppedAt") and not e.get("closedAt")
+            res.check("d1-pick-hosted", ok_picker and ok_row and ok_attach and ok_hist and ok_live,
+                      f"原生选择器={ok_picker} 搜索行={ok_row} attach={ok_attach} "
+                      f"历史={ok_hist} registry活={ok_live}")
+        finally:
+            s.close()
+        run([PIBG, "stop", "parity-d1"], env=env, cwd=wd, check=False, timeout=30)
+
+    # d4 跨项目：原生 pi 在 wd2 造未托管会话 → wd 里 -r 的 All 页签选中 →
+    #    交接 cwd=wd2 → ensure_hosted 在原目录收编
+    if want("d4-cross-project"):
+        os.makedirs(wd2, exist_ok=True)
+        # 会话文件在 pi 启动即落盘：差集基准必须在起进程前取
+        sids_before = {h.get("id") for h in _scan_session_files(agent).values()}
+        n = PtySession([NODE, PI_CLI, "-n", "crossproj-d4"], cwd=wd2, env=env,
+                       name="armD-d4-native", log_path=os.path.join(logs, "armD-d4-native.ansi"))
+        sid4 = None
+        try:
+            if not n.wait_for("alt+enter to queue", timeout=60):
+                res.check("d4-cross-project", False, "wd2 原生 pi 未就绪")
+                return
+            n.type_text("CROSSMARK")
+            if not n.wait_for("收到", timeout=60):
+                res.check("d4-cross-project", False, "wd2 原生会话首轮未完成")
+                return
+            n.keys(b"\x03"); time.sleep(0.25); n.keys(b"\x03")
+            if not n.exited(timeout=8):
+                n.keys(b"\x03"); time.sleep(0.25); n.keys(b"\x03")
+                n.exited(timeout=8)
+        finally:
+            n.close()
+        # 找到 wd2 桶里新出现的 sid
+        for fp, h in _scan_session_files(agent).items():
+            if (
+                h.get("id")
+                and h.get("id") not in sids_before
+                and os.path.realpath(h.get("cwd") or "") == os.path.realpath(wd2)
+            ):
+                sid4 = h["id"]
+        if sid4 is None:
+            res.check("d4-cross-project", False, "wd2 会话文件未找到")
+            return
+        reg = json.load(open(os.path.join(broker, "registry.json")))
+        if any(x.get("sessionId") == sid4 for x in reg):
+            res.check("d4-cross-project", False, "wd2 会话不该在册（应是未托管原生会话）")
+            return
+        s = PtySession([PIBG, "resume"], cwd=wd, env=env, name="armD-d4",
+                       log_path=os.path.join(logs, "armD-d4.ansi"))
+        try:
+            ok_picker = s.wait_for("Resume Session (Current Folder)", timeout=60)
+            if ok_picker:
+                s.keys(b"\t")  # Tab = tui.input.tab：Current Folder ↔ All
+            ok_all = s.wait_for("Resume Session (All)", timeout=15) if ok_picker else False
+            if ok_all:
+                s.type_text("crossproj")  # 按会话名搜索（-n 落盘）
+                time.sleep(0.8)
+                ok_row = s.wait_for("crossproj-d4", timeout=15)
+            else:
+                ok_row = False
+            if ok_row:
+                s.keys(b"\r")
+            ok_attach = s.wait_for("← agents", timeout=90) if ok_row else False
+            ok_hist = s.wait_for("CROSSMARK", timeout=60) if ok_attach else False
+            reg = json.load(open(os.path.join(broker, "registry.json")))
+            e4 = next((x for x in reg if x.get("sessionId") == sid4), None)
+            ok_adopt = bool(e4) and os.path.realpath(e4.get("cwd") or "") == os.path.realpath(wd2) \
+                and not e4.get("stoppedAt")
+            res.check("d4-cross-project", ok_picker and ok_all and ok_row and ok_attach and ok_hist and ok_adopt,
+                      f"选择器={ok_picker} All页签={ok_all} 搜索行={ok_row} attach={ok_attach} "
+                      f"历史={ok_hist} 原目录收编={ok_adopt}")
+        finally:
+            s.close()
+        run([PIBG, "stop", sid4], env=env, cwd=wd, check=False, timeout=30)
+
+    # d5 非 tty：die 指路（原生 -r 同样需要终端）
+    if want("d5-non-tty"):
+        r5 = run([PIBG, "resume"], env=env, cwd=wd, check=False)
+        ok = r5.returncode != 0 and "tty" in (r5.stderr + r5.stdout)
+        res.check("d5-non-tty", ok,
+                  f"rc={r5.returncode} 提示含tty={'tty' in (r5.stderr + r5.stdout)}")
+
+
+# ---------------------------------------------------------------------------
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--arms", default="A,B,C", help="A / B / C / 任意逗号组合")
+    ap.add_argument("--arms", default="A,B,C,D", help="A / B / C / D / 任意逗号组合")
     ap.add_argument("--cases", default=None, help="逗号分隔的 case 名（默认全量）")
     ap.add_argument("--work", default="/tmp/xbjs-parity")
     ap.add_argument("--keep", action="store_true", help="保留既有 work 目录")
@@ -963,6 +1178,8 @@ def main():
             run_arm_b(agent, broker, wd, logs, res, only)
         if "C" in arms:
             run_arm_c(agent, broker, wd, logs, res, only)
+        if "D" in arms:
+            run_arm_d(agent, broker, wd, logs, res, only)
 
         report = os.path.join(logs, "parity-report.md")
         n_fail = res.report(report)

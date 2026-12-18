@@ -107,6 +107,9 @@ pi/extensions/xbj-session/
   index.ts            # 工厂：attach 分支（幂等）→ takeover；否则四工具（现状）
   client/             # 从 attach-client.mjs 迁入（模块化，.mjs 原生 ESM）
     takeover.mjs      #   patch IM.run + swap runtimeHost + 重建 footer + 重注册回调
+    handoff.mjs       #   `pi -r` 原生化（12-18）：真 pi -r 客户端里 IM.run 前
+                      #   把原生选定会话写进 XBJ_SESSION_RESUME_OUT 后干净退出，
+                      #   托管交 pibg（选择器全程原生，见设计文档 r-native 节）
     attach.mjs        #   attach(opts)（agents-view 宿主路径直接 new IM）+ preload
     rpc.mjs           #   RpcConnection（原样）
     remote-session.mjs#   RemoteAgentSession/RemoteRuntime/StreamReconstructor
@@ -122,7 +125,8 @@ pi/xbj-session/
 
 兼容清单全部保留：← agents（宿主+standalone 两路径）、Ctrl+R 改名、
 Ctrl+X 强停、q/Esc <300ms（键所有权状态机原样）、PI_OFFLINE 空串兜底、
-防双开 ensure_hosted、pi -c/-r 托管语义（wrapper/pibg 层不动）、
+防双开 ensure_hosted、pi -c 托管语义（wrapper/pibg 层不动；pi -r 于
+12-18 原生化：pibg resume 起真 pi -r + handoff 交接，选择器不再手搓）、
 唤醒语义、/export jsonl 客户端实现、压缩 resync、/reload（xbj_reload）。
 
 ## 三、风险与限制清单（如实交付给用户）

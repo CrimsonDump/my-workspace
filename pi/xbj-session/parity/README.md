@@ -1,5 +1,14 @@
 # parity：xbj-session attach 保真度对拍（可重跑脚本）
 
+> 2026-12-18 起新增 arm-D（`pi -r` 原生化：pibg resume → 真 pi -r 原生
+> 选择器 → 扩展 handoff 交接 → 托管 attach），四臂 63/63 绿。跑法：
+> `python3 run_parity.py --arms D --work /tmp/x`。case：d0 造料、
+> d2 Esc 取消（原生「No session selected」退 0 + 全部会话文件零写入）、
+> d1 搜索+Enter 选会话（历史可见 + registry live）、d4 跨项目（All 页签
+> 选别的 cwd 的未托管原生会话 → 按交接 cwd 原目录收编）、d5 非 tty die。
+> 细节见 pi/docs/xbj-session-design.md「r-fix → r-native」节与
+> pi/extensions/xbj-session/client/handoff.mjs 头注。
+
 `pi attach` 与原生 pi 跑同一组操作，逐项对拍 TUI 能力面。设计稿
 `pi/docs/xbj-native-attach-plan.md` §四；**对拍全绿 = 新客户端交付的硬验收**，
 对拍不过的项要么修到绿、要么列入设计稿 §三限制清单并说服用户。
