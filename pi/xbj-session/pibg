@@ -422,7 +422,7 @@ def agent_dir() -> str:
 
 
 def bucket_dir_for(cwd: str, session_dir: str | None = None) -> str:
-    """cwd → 会话目录。默认 <agentDir>/sessions/<桶名>（原生转义：去首斜杠后
+    r"""cwd → 会话目录。默认 <agentDir>/sessions/<桶名>（原生转义：去首斜杠后
     [/\:]→"-"，两端包 "--"，点号、下划线原样）；显式 --session-dir 时原生
     语义为该目录顶层、无桶子目录（README 已知边界有记）。"""
     if session_dir:
