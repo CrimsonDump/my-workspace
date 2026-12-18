@@ -20,6 +20,7 @@ CC 没有 pi 那样的扩展钩子能接管「开会话」这一步，所以做�
 | 已经有 pane 在显示它 | 跳过：有 `claude attach <它>` 的 pane，或 pane 标题（去掉开头状态字形）就是它的名字（agents view 正看着它）。zcc 登记过、但 pane 已经没了的（会话停了 attach 退出），当场核对后作废，不等下一轮回收 |
 | 会话停了 / 结束了 | `claude attach` 自己退出，pane 随之关掉 |
 | 按需关 pane（`close`） | 只在被叫时做：关掉所有 zellij 会话里正显示这个会话的 pane —— 前台是 `claude attach <它>` 的（谁开的都算），和标题就是它名字的 agents view（`claude agents`）。前台直接跑着它的 `claude`（不是后台会话）不关、只报出来：关了会话就没了。会话本身不动，照常在后台跑。记下这个会话（`~/.claude/zcc/closed.json`，7 天过期）：之后它被 respawn / 叫醒也不再补开 pane，直到手动 `zcc.py open <它>` |
+| attach pane 的标题卡在命令行 | 每 10 秒查一次 `zellijSession`：前台是裸 `claude attach <id>`、标题仍等于这条命令行的 pane（典型是 zellij 会话从复活缓存恢复：缓存里存的是 `exec` 之后的命令，开头那步发标题没了，Claude 又只在状态变化时才发标题），清掉 pane 名并往这个 attach 进程的终端补写 `✳ <会话名>` 标题，状态插件随即接管。每个 pane（按 attach 进程）只试一次；谁开的 pane 都管；不受 `enabled` 影响，`healTitles: false` 关掉 |
 | 闲置回收 | 只回收 zcc 开的 pane：会话状态 idle 且没有客户端正看着这个 pane，连续超过 `idleTimeoutMinutes`（默认 60）就关 pane。名字以 `keepPrefix`（`keep-`）开头的不回收 |
 
 - 关 pane 只是断开查看端，**会话本身不动**：之后 Claude Code 自己的 supervisor 会把没人 attach 的闲置会话停掉（约 1 小时），对话保留，`claude attach <id>` 随时接回。
@@ -36,6 +37,7 @@ python3 cc/zcc/zcc.py open <id|名字>   # 立刻给某个会话开 pane（--for
 python3 cc/zcc/zcc.py open <id|名字> --tab here|<tab id>  # 开到指定 tab（here = 客户端正看着的 tab），满了也放；zcc 先前给它开在别的 tab 的 pane 关掉（= 挪过来）
 python3 cc/zcc/zcc.py close [<id|名字>] [--dry-run]  # 关掉显示某会话的 pane，会话照常在后台跑；不给参数 = 当前后台会话自己（$CLAUDE_JOB_DIR）
 python3 cc/zcc/zcc.py reap            # 立刻跑一轮闲置回收
+python3 cc/zcc/zcc.py heal [--dry-run] # 立刻修一轮标题卡在命令行的 attach pane（watcher 每 10 秒自动做）
 python3 cc/zcc/zcc.py watch           # watcher 本体（单例，cron 保活，一般不手动跑）
 ```
 
@@ -57,7 +59,8 @@ python3 cc/zcc/zcc.py watch           # watcher 本体（单例，cron 保活，
 
 | 键 | 默认 | 说明 |
 |---|---|---|
-| `enabled` | `true` | 总开关 |
+| `enabled` | `true` | 自动开 pane / 闲置回收的总开关 |
+| `healTitles` | `true` | 修标题卡在命令行的 attach pane（和 `enabled` 无关） |
 | `zellijSession` | `main` | 往哪个 zellij 会话开 pane |
 | `maxPanesPerTab` | 8 | 每个 tab 终端 pane 上限（平铺 + 浮动，含别人开的） |
 | `tabNamePrefix` | `cc-` | 新 tab 名 = 前缀 + 序号 |
@@ -77,6 +80,9 @@ python3 cc/zcc/zcc.py watch           # watcher 本体（单例，cron 保活，
   名字压过程序发的 OSC 标题，`rename-pane -p <id> ""` 后才显示程序自己设的终端标题；定向切出来的 pane（`run --direction` + `ZELLIJ_PANE_ID`）不钉，标题直接生效。
   zcc 开完一律 `rename-pane ""`。**别手写 `zellij run` 开 attach pane**：要放进指定 tab 用 `open --tab`。2026-12-11 有会话照抄 `attach_cmd` 用 `run --tab-id` 开 pane、漏了这一步，
   pane 名一直是整条 `/bin/sh -c printf …` 命令行，状态插件认不出（隔离会话实测：`--tab-id` 两组都钉住、晚 1 秒再发 OSC 也一样，定向切的一组不钉，清名字后两组都显示 OSC 标题）。
+- zellij 会话从复活缓存恢复时，按缓存里的命令重开 pane：zcc 开的 attach pane 变成裸 `claude attach <id>`（`/bin/sh -c printf …` 那层已经 `exec` 掉了），
+  没被插件改过名的 pane 名字为空，标题退回命令行（`current_title`：没名字、终端也没收到过标题时用初始标题 = 命令行），此时 `rename-pane ""` 不起作用。
+  往 attach 进程的终端（`/proc/<pid>/fd/1` 指向的 `/dev/pts/N`）写一个 OSC 0 标题即可，和程序自己发的等价（2026-12-18 实测：三个 pane 恢复成 `✳ <名字>`，插件一秒内换成 `✋ <名字>`）。
 - zellij CLI 退出码和打印的 pane id 不可靠，所以每次变更后都用 `list-panes` 复核。
 - 往有全屏 pane 的 tab 加 pane 会取消全屏；`toggle-fullscreen -p` 能恢复但会经过两次重排。
 - 新后台会话在 `~/.claude/jobs/<短 id>/` 建目录；续起（respawn / 唤醒）不建新目录，只是 `~/.claude/daemon/roster.json` 的 `workers.<短 id>` 换成新的 `pid`（会话停掉时这一项被删掉）；

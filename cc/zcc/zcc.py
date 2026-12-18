@@ -30,6 +30,11 @@ Claude Code counterpart of zpi's auto-pane behaviour (pi/extensions/zpi):
     detaches the viewer; the session itself is left to Claude Code (its own
     supervisor stops unattached idle sessions; `claude attach` brings them
     back).
+  * Title healing (`healTitles`, independent of `enabled`): every 10 s, a
+    pane running a bare `claude attach <job>` whose title is still its
+    command line (a zellij session revived from its resurrection cache reruns
+    the post-`exec` command, without attach_cmd's leading OSC title) gets its
+    name unpinned and "✳ <name>" written to the attach client's terminal.
 
 zellij 0.45.1 facts this relies on (verified on this machine):
   * Pane commands get the zellij *server's* environment, not the caller's.
@@ -93,6 +98,7 @@ DEFAULT_CONFIG = {
     "pollSeconds": 2,
     "reapIntervalSeconds": 60,
     "graceSeconds": 3,  # let viewers/agents views settle before deduping
+    "healTitles": True,  # fix attach panes stuck on their command-line title (independent of "enabled")
 }
 
 # Variables a Claude Code process exports to its children; a `claude attach`
@@ -602,6 +608,111 @@ def open_pane(cfg: dict, short: str, st: dict, want_tab: int | None = None) -> d
     }
 
 
+# ---------------------------------------------------------------------------
+# attach panes stuck on their command-line title
+# ---------------------------------------------------------------------------
+
+HEAL_SECONDS = 10
+
+
+def stale_attach_panes(panes: list[dict]) -> list[tuple[dict, str]]:
+    """[(pane, job)]: live panes running a bare `claude attach <job>` whose title
+    is still their command line.
+
+    A zellij session revived from its resurrection cache reruns each pane's
+    command as it stood when saved: for a pane zcc opened that is the bare
+    `claude attach <job>` left after attach_cmd's `exec`, without the leading
+    OSC title.  Claude only sets the terminal title when the session's state
+    changes, so the pane shows its command line (zellij's fallback title, or a
+    pinned name) and zellij-claude-status cannot match it until then.
+    """
+    out = []
+    for p in terminal_panes(panes):
+        if p.get("exited") or p.get("is_held"):
+            continue
+        cmd = (p.get("pane_command") or p.get("terminal_command") or "").strip()
+        toks = cmd.split()
+        if len(toks) != 3 or os.path.basename(toks[0]) != "claude" or toks[1] != "attach":
+            continue
+        title = (p.get("title") or "").strip()
+        if title and title in {cmd, (p.get("terminal_command") or "").strip()}:
+            out.append((p, toks[2]))
+    return out
+
+
+def _proc_argv(pid: str) -> list[str]:
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return []
+    return [a.decode(errors="replace") for a in raw.rstrip(b"\0").split(b"\0")] if raw else []
+
+
+def attach_clients(zs: str, job: str) -> list[tuple[int, str]]:
+    """[(pid, tty)] of the `claude attach <job>` processes that zellij session
+    `zs` runs as pane commands (direct children of its server)."""
+    out = []
+    uid = os.getuid()
+    for d in Path("/proc").iterdir():
+        if not d.name.isdigit():
+            continue
+        try:
+            if d.stat().st_uid != uid:
+                continue
+            argv = _proc_argv(d.name)
+            if len(argv) != 3 or os.path.basename(argv[0]) != "claude" or argv[1:] != ["attach", job]:
+                continue
+            ppid = (d / "stat").read_text().rsplit(")", 1)[1].split()[1]
+            server = _proc_argv(ppid)
+            if not (server and os.path.basename(server[0]) == "zellij" and "--server" in server):
+                continue
+            if not server[-1].rstrip("/").endswith(f"/{zs}"):
+                continue
+            tty = os.readlink(d / "fd" / "1")
+        except (OSError, IndexError):
+            continue
+        if tty.startswith("/dev/pts/"):
+            out.append((int(d.name), tty))
+    return out
+
+
+def heal_titles(cfg: dict, tried: set) -> list[str]:
+    """Give each stale attach pane the "✳ <name>" title zcc's own panes start
+    with: unpin the pane name, then write the OSC title to the attach client's
+    terminal.  Each (pane, attach pids) is tried once; Claude's own title
+    takes over at the session's next state change either way."""
+    zs = cfg["zellijSession"]
+    acts = []
+    stale = stale_attach_panes(list_panes(zs))
+    if not stale:
+        return acts
+    live = sessions_by_job()
+    for p, job in stale:
+        clients = attach_clients(zs, job)
+        key = (zs, p["id"], job, tuple(sorted(pid for pid, _ in clients)))
+        if key in tried:
+            continue
+        tried.add(key)
+        name = (live.get(job) or {}).get("name") or (job_state(job) or {}).get("name") or job
+        zj(["-s", zs, "action", "rename-pane", "-p", pane_ref(p), ""])
+        wrote = []
+        for pid, tty in clients:
+            try:
+                fd = os.open(tty, os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
+                try:
+                    os.write(fd, f"\033]0;✳ {name}\007".encode())
+                finally:
+                    os.close(fd)
+                wrote.append(f"{pid}:{tty}")
+            except OSError as exc:
+                wrote.append(f"{pid}:{tty} failed {exc.strerror}")
+        acts.append(
+            f"{job}: {pane_ref(p)} showed its command line; title '✳ {name}' -> "
+            + (", ".join(wrote) or "no attach client found")
+        )
+    return acts
+
+
 def consider(cfg: dict, short: str, first_seen: float, force: bool = False) -> str:
     """Decide about one job. Returns 'wait' to retry later, else a final verdict."""
     now = time.time()
@@ -844,6 +955,8 @@ def cmd_watch(_args) -> int:
     )
 
     last_reap = 0.0
+    last_heal = 0.0
+    healed: set = set()
     while True:
         try:
             if code.stat().st_mtime != code_mtime:
@@ -880,6 +993,10 @@ def cmd_watch(_args) -> int:
                 last_reap = time.time()
                 for a in reap(cfg):
                     log(f"reap: {a}")
+            if cfg.get("healTitles", True) and time.time() - last_heal >= HEAL_SECONDS:
+                last_heal = time.time()
+                for a in heal_titles(cfg, healed):
+                    log(f"heal: {a}")
             time.sleep(max(0.5, float(cfg["pollSeconds"])))
         except KeyboardInterrupt:
             return 0
@@ -1017,6 +1134,24 @@ def cmd_reap(_args) -> int:
     return 0
 
 
+def cmd_heal(args) -> int:
+    cfg = load_config()
+    if args.dry_run:
+        stale = stale_attach_panes(list_panes(cfg["zellijSession"]))
+        for p, job in stale:
+            print(f"{job}: {pane_ref(p)} title {p.get('title')!r}; clients {attach_clients(cfg['zellijSession'], job)}")
+        if not stale:
+            print("no attach pane shows its command line")
+        return 0
+    acts = heal_titles(cfg, set())
+    for a in acts:
+        log(f"heal: {a}")
+        print(a)
+    if not acts:
+        print("no attach pane shows its command line")
+    return 0
+
+
 def cmd_status(_args) -> int:
     cfg = load_config()
     try:
@@ -1073,6 +1208,13 @@ def main() -> int:
     p.add_argument("--dry-run", action="store_true", help="only list the panes that would be closed")
     p.set_defaults(fn=cmd_close)
     sub.add_parser("reap", help="run one idle-reap pass now").set_defaults(fn=cmd_reap)
+    p = sub.add_parser(
+        "heal",
+        help="give `claude attach` panes still titled with their command line (e.g. after a "
+        "zellij session was revived) a '✳ <name>' title; the watcher does this every 10 s",
+    )
+    p.add_argument("--dry-run", action="store_true", help="only list such panes")
+    p.set_defaults(fn=cmd_heal)
     sub.add_parser("status", help="watcher state and open zcc panes").set_defaults(fn=cmd_status)
     args = ap.parse_args()
     return args.fn(args)

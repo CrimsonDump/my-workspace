@@ -9,5 +9,6 @@
 	"skipNamePattern": "",
 	"pollSeconds": 2,
 	"reapIntervalSeconds": 60,
-	"graceSeconds": 3
+	"graceSeconds": 3,
+	"healTitles": true
 }
