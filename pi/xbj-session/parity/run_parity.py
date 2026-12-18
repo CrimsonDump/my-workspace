@@ -629,7 +629,7 @@ def run_arm_b(agent, broker, wd, logs, res: Results, only=None):
     # 干净退 1（一行断连消息，无 Node fatal dump）。修复前：exit 劫持把
     # closeHandler 的 exit(1) 变成 rejection 抛回，而 pi 的 cli.js 调 main()
     # 不接 rejection，IM.stop 又已摘掉 uncaughtException 处理器 → Node 崩
-    # dump（用户实测三连崩，repro_disconnect.py 可直演）。单独开会话：
+    # dump（用户实测三连崩，临时杀 broker 的会话可直演）。单独开会话：
     # 杀 broker 是破坏性操作，不碰主流程的 parity-b。
     if want("b16-disconnect"):
         r16 = run([PIBG, "new", "--brief", "--name", "parity-b16", "--cwd", wd, "--", "你好"],
@@ -667,6 +667,57 @@ def run_arm_b(agent, broker, wd, logs, res: Results, only=None):
                               f"断连消息={ok_msg} 退出码={code} 无崩溃dump={no_dump}")
             finally:
                 s16.close()
+
+    # b17 双开防线（2026-12-18 修复验收）：attach 中 /new 切到新会话后，
+    # registry.currentSessionId 上报 + pibg 收编前按它找活宿主。修复前：
+    # wake/continue 一个已切走的会话 sid 会 adopt 成第二个 broker（双进程
+    # 写同一会话文件，用户实测双活 14 分钟）。
+    if want("b17-switch-track"):
+        r17 = run([PIBG, "new", "--brief", "--name", "parity-b17", "--cwd", wd, "--", "你好"],
+                  env=env, cwd=wd, check=False)
+        if r17.returncode != 0:
+            res.check("b17-switch-track", False, f"pibg new parity-b17 失败: {r17.stderr.strip()[:120]}")
+        else:
+            s17 = PtySession([PIBG, "attach", "parity-b17"], cwd=wd, env=env,
+                             name="armB-b17", log_path=os.path.join(logs, "armB-b17.ansi"))
+            try:
+                ok_ready = s17.wait_for("← agents", timeout=90) and s17.wait_for("收到", timeout=60)
+                if not ok_ready:
+                    res.check("b17-switch-track", False, "attach TUI 未就绪")
+                else:
+                    # /new 切到新会话，并在新会话里跑一轮（验证切换生效）
+                    s17.type_text("/new")
+                    time.sleep(3.0)
+                    m17 = s17.mark()
+                    s17.type_text("SWITCHMARK")
+                    ok_new = s17.wait_for("收到", timeout=30, since=m17)
+                    # registry 上报：entry.currentSessionId = 新会话 sid，且新 sid 没被收编成独立条目
+                    reg = json.load(open(os.path.join(broker, "registry.json")))
+                    e17 = next((x for x in reg if x.get("name") == "parity-b17"), None)
+                    s2 = (e17 or {}).get("currentSessionId") or ""
+                    ok_track = bool(e17) and bool(s2) and s2 != e17["sessionId"] and \
+                        not any(x.get("sessionId") == s2 for x in reg)
+                    # 双开防线：wake 新 sid 必须回到活宿主（"已在运行"），不得收编成第二个 broker
+                    ok_wake = False
+                    if ok_track:
+                        rw = run([PIBG, "wake", s2], env=env, cwd=wd, check=False)
+                        reg = json.load(open(os.path.join(broker, "registry.json")))
+                        # 修复前：adopt 成第二个 broker（registry 多出 s2 条目）；修复后：
+                        # 返回宿主条（输出里是 parity-b17 的 sid，不是 s2）
+                        ok_wake = (rw.returncode == 0 and e17["sessionId"] in rw.stdout
+                                   and not any(x.get("sessionId") == s2 for x in reg))
+                    # 活宿主还能正常收消息（同一个 broker，客户端可见）
+                    ok_deliver = False
+                    if ok_wake:
+                        m17 = s17.mark()
+                        run([PIBG, "send", "parity-b17", "switch-probe"], env=env, cwd=wd, check=False)
+                        ok_deliver = s17.wait_for("switch-probe", timeout=15, since=m17) and \
+                            s17.wait_for("收到", timeout=30, since=m17)
+                    res.check("b17-switch-track", ok_new and ok_track and ok_wake and ok_deliver,
+                              f"切会话往返={ok_new} 上报={ok_track} wake不双开={ok_wake} 消息投递={ok_deliver}")
+            finally:
+                s17.close()
+            run([PIBG, "stop", "parity-b17"], env=env, cwd=wd, check=False, timeout=30)
 
     # 收尾：停会话（幂等）
     run([PIBG, "stop", name], env=env, cwd=wd, check=False, timeout=30)

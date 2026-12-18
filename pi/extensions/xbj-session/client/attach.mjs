@@ -196,6 +196,8 @@ export async function attach(opts = {}) {
 	});
 	session._installManager(sm); // appendLabelChange 改道 RPC set_session_name
 	session._refreshUsage();
+	// 双开防线的自愈上报（同 takeover 9b）：宿主可能已切到别的水会话
+	session._syncSessionState();
 
 	const runtime = new RemoteRuntime({ rpc, services, session });
 	relay = new ExtensionUiRelay(rpc);

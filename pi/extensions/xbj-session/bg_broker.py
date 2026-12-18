@@ -966,6 +966,24 @@ class Broker:
 
     # -- xbj_reload（/reload 的后端：原地重启 pi） ------------------------------
 
+    def handle_session_sync(self, obj: dict[str, Any]) -> None:
+        """xbj_session_sync：attach 客户端上报宿主当前会话（/new、switch、
+        fork、/name、attach 自愈时发；fire-and-forget，不转发给 pi）。
+        registry.currentSessionId 是 pibg ensure_hosted 的双开防线：pi -c /
+        --session 收编不在册的会话文件前，先按它找活宿主——否则 /new 切走
+        后 pi -c 会把新会话收编成第二个宿主，双进程写同一文件（2026-12-18
+        用户实测踩坑）。name 一并同步：/name 改的是会话文件，登记表名跟走
+        （pibg rename 对活会话也经 set_session_name 落文件，两边不打架）。"""
+        sid = str(obj.get("sid") or "").strip()
+        if not sid:
+            return
+        name = str(obj.get("name") or "").strip()
+        fields: dict[str, Any] = {"currentSessionId": sid}
+        if name:
+            fields["name"] = name[:32]
+        update_entry(self.sid, **fields)
+        self.log(f"session sync: host now on {sid}{f' (name {name[:32]})' if name else ''}")
+
     def handle_reload_request(self, obj: dict[str, Any], conn: socket.socket) -> None:
         """xbj_reload：优雅杀掉 pi 子进程后同 sid 原地换新——新 pi 从会话文件
         全量重载，扩展 / skills / prompts / 上下文文件全部新读（原生 /reload
@@ -1114,6 +1132,14 @@ class Broker:
                     if isinstance(obj, dict) and obj.get("type") == "xbj_reload":
                         self.handle_reload_request(obj, conn)
                         continue
+                if b'"xbj_session_sync"' in line:
+                    try:
+                        obj = json.loads(line)
+                    except ValueError:
+                        obj = None
+                    if isinstance(obj, dict) and obj.get("type") == "xbj_session_sync":
+                        self.handle_session_sync(obj)
+                        continue
                 self.queue_pi_line(line)
         return True
 
@@ -1203,6 +1229,7 @@ class Broker:
             brokerPid=None,
             clients=None,
             lastActivity=self.last_activity or now_ms(),
+            currentSessionId=None,  # 宿主已死：双开防线标记随停清除
         )
         self.log(f"broker exit: {reason}")
 

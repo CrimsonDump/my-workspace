@@ -92,7 +92,7 @@ export async function installClientTakeover(opts = {}) {
 		// unregisterSignalHandlers 把 pi 的 uncaughtException 处理器摘了——
 		// 逃逸的 rejection 只会变成 Node 的 fatal dump（2026-12-18 用户实测
 		// 三连崩：「Error: pi 以退出码 1 退出 … Node.js v24.18.0」，pty 复现
-		// byte 级一致，repro_disconnect.py）。
+		// byte 级一致）。
 		const settled = { done: false };
 		let settle;
 		const done = new Promise((r) => (settle = r));
@@ -294,6 +294,11 @@ async function takeover(im, sdk, opts) {
 		console.error("takeover: 与会话的连接已断开（会话被停止或 broker 退出）。");
 		process.exit(1);
 	};
+
+	// 9b) 双开防线的自愈上报：宿主的当前会话可能在旧客户端时期已切走
+	//     （/new 等）——初始拉取后上报一次，registry.currentSessionId
+	//     补齐后 pibg 收编路径才不会双开同一会话文件
+	session._syncSessionState();
 
 	void runQueue(); // connect→就绪期间积压事件按序重放
 

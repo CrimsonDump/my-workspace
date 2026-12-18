@@ -624,6 +624,22 @@ def ensure_hosted(
                 print(f"pibg: 会话 {sid} 已在运行，本次附加参数不生效（活会话不重启，模型等以会话内为准）：{' '.join(pi_args)}", file=sys.stderr)
                 bg.update_entry(sid, piArgs=None)  # 消费掉：活会话用不上，不留给后续唤醒
             return e  # 活着：直接 attach，不碰进程
+        # 双开防线（2026-12-18）：sid 不在册（或已停）但它可能是某个活
+        # broker 宿主的**当前会话**（客户端 /new、switch、fork 后上报的
+        # registry.currentSessionId）→ 那个 broker 正开着这个会话文件：
+        # 直接回去 attach 它。不查就在下百 adopt/wake = 第二个宿主写同一
+        # 文件，会话分叉（用户实测：others 宿主 /new 切走后 pi -c 把新
+        # 会话收编成第二个宿主，双活了 14 分钟）。
+        holder = next(
+            (
+                x
+                for x in reg
+                if x.get("currentSessionId") == sid and not x.get("closedAt") and not x.get("stoppedAt")
+            ),
+            None,
+        )
+        if holder is not None and probe(holder) is not None:
+            return holder
         if session_dir:
             sd_abs = os.path.abspath(session_dir)
             if e is not None:
@@ -674,6 +690,7 @@ def ensure_hosted(
             "lastActivity": now,
             "socket": sock_path,
             "firstPromptAck": None,
+            "currentSessionId": None,  # 唤醒 = 宿主回到自己的 sid；切走后由客户端上报重设
         }
         if pi_args is not _UNSET:
             fields["piArgs"] = list(pi_args) if pi_args else None
@@ -1238,7 +1255,7 @@ def cmd_attach(rest: list[str]) -> None:
         # 客户端进程 cwd = 会话目录（AGENTS.md 收集 / skills / inMemory 管理器
         # 全按 cwd；execve 无 cwd 参数，先 chdir）
         os.chdir(cwd)
-    # PI_OFFLINE：134 无外网出口，IM 启动时 fire-and-forget 的版本/模型目录/包
+    # PI_OFFLINE：无外网出口的机器上，IM 启动时 fire-and-forget 的版本/模型目录/包
     # 更新检查的 fetch 会挂死（glibc DNS ~20s），且挂起请求让 node 原生退出路径
     # 同步阻塞 ~20s（← 退出被拖住，实测 2026-12-17）。关掉换即时退出；已设尊重
     # ——但 SDK 侧判断是 presence（空串 = 未设），空串 export 会绕过 setdefault
@@ -1569,10 +1586,15 @@ def cmd_wake(rest: list[str]) -> None:
     reg = bg.load_registry()
     e = bg.find_entry(reg, rest[0])
     if e is None:
-        # 不在册：像会话 id 且能找到会话文件 → 收编后唤醒（与 attach 一致）
+        # 不在册：像会话 id 且能找到会话文件 → 收编后唤醒（与 attach 一致）；
+        # 若它是某活宿主的当前会话（双开防线，ensure_hosted 内部判），
+        # 返回的是宿主条且不另起进程
         if find_session_file_by_sid(rest[0], os.getcwd()) is None:
             die(f"没有匹配 \"{rest[0]}\" 的会话（pibg list 查）")
         e = ensure_hosted(rest[0])
+        if e["sessionId"] != rest[0].strip():
+            print(f"会话 {rest[0]} 是 \"{e['name']}\"（{e['sessionId']}）宿主的当前会话，已在运行——直接进即可（pi agents / pibg attach {e['name']}）。")
+            return
         print(f"已收编并唤醒 \"{e['name']}\"（{e['sessionId']}，空闲启动、无消息）。")
         return
     sid = e["sessionId"]

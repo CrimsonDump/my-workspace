@@ -360,6 +360,7 @@ export class RemoteAgentSession {
 		this._contextUsage = undefined;
 		this._thinkingLevels = null; // 缓存 get_available_thinking_levels
 		this._scopedModels = [];
+		this._syncSeq = 0; // xbj_session_sync 线 id 序号
 	}
 
 	// —— 直通的本地真对象 ——
@@ -589,6 +590,27 @@ export class RemoteAgentSession {
 		const waiters = this._idleWaiters;
 		this._idleWaiters = [];
 		for (const w of waiters) w();
+	}
+
+	/** 通知 broker 宿主当前会话（双开防线的客户端侧）：xbj_session_sync。
+	 * 触发点：attach 初始拉取后（自愈：宿主可能在旧客户端时期已切走）、
+	 * resync（switch/new/fork/reload）、setSessionName。broker 据此更新
+	 * registry.currentSessionId（+name），pibg 的 ensure_hosted 收编前先
+	 * 按它找活宿主——否则 /new 切走后 pi -c 会把新会话收编成第二个宿主，
+	 * 双进程写同一文件（2026-12-18 用户实测踩坑）。fire-and-forget：旧
+	 * broker 不认识这行会转发给 pi（未知命令，应答被忽略），无害。 */
+	_syncSessionState() {
+		const sid = typeof this._sessionId === "string" ? this._sessionId : "";
+		if (!sid) return;
+		const name = typeof this._sessionName === "string" ? this._sessionName : "";
+		try {
+			this.rpc.send({
+				id: `xbj-sync-${process.pid}-${++this._syncSeq}`,
+				type: "xbj_session_sync",
+				sid,
+				...(name ? { name } : {}),
+			});
+		} catch {}
 	}
 
 	_refreshUsage() {
@@ -823,6 +845,8 @@ export class RemoteAgentSession {
 	async setSessionName(name) {
 		await this.rpc.request({ type: "set_session_name", name }, 30000);
 		this._sessionName = name;
+		// 登记表名跟走（双开防线同一条上报线）
+		this._syncSessionState();
 		// label 条目经 entry_appended 事件落到内存管理器；给点时间让 footer 立即对上
 		const deadline = Date.now() + 500;
 		while (this._sessionManager.getSessionName() !== name && Date.now() < deadline) {
@@ -955,6 +979,8 @@ export class RemoteAgentSession {
 		// 重建内存 sessionManager（get_entries 含 header，append 顺序即树序）
 		this._rebuildManager(entriesR.entries ?? []);
 		this._reconstructor.onEnd();
+		// 切会话/换新后上报宿主当前会话（双开防线，见 _syncSessionState）
+		this._syncSessionState();
 	}
 
 	/** get_entries 全量重拉 → 重建内存 sessionManager（resync 与压缩同步共用）。 */
