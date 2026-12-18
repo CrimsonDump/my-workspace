@@ -96,6 +96,9 @@ export async function attach(opts = {}) {
 
 	const rpc = new RpcConnection(socket);
 	await rpc.connect();
+	const _t0 = Date.now();
+	const _crumb = (tag) => console.error(`attach-trace ${Date.now() - _t0}ms ${tag}`); // 2026-12-18 Enter 卡死取证：stderr 无缓冲，卡在哪一眼可见
+	_crumb("connected");
 
 	// 先接线事件泵（connect 到 session 就绪之间到达的行先排队，之后按序重放）
 	const queued = [];
@@ -142,6 +145,7 @@ export async function attach(opts = {}) {
 		rpc.close();
 		throw new Error(`拉取会话状态失败: ${e.message}`);
 	}
+	_crumb("pulled");
 
 	const sessionCwd =
 		opts.cwd || entriesR.entries?.find((e) => e.type === "session")?.cwd || process.cwd();
@@ -153,7 +157,16 @@ export async function attach(opts = {}) {
 
 	// 本地真 services（与 host 同机同文件；按 cwd 缓存——settings 中途改了要
 	// 重启 agents-view 才生效，与常驻 pi 同级语义）
-	const services = await getServices(sdk, sessionCwd || process.cwd());
+	// getServices 带 60s 超时（2026-12-18）：同进程二次 attach（agents 视图
+	// Enter）曾无限悬挂且无任何反馈（连接保持、30s 拉取超时已过、无关闭痕迹），
+	// 卡点未能定位——超时把静默挂死变成可见错误，面包屑同时落地
+	const services = await Promise.race([
+		getServices(sdk, sessionCwd || process.cwd()),
+		new Promise((_, rej) =>
+			setTimeout(() => rej(new Error(`本地 services 初始化超时（cwd=${sessionCwd}）——见 attach-trace 面包屑`)), 60000)
+		),
+	]);
+	_crumb("services");
 
 	// 内存 sessionManager 灌入历史条目（真实 sid：getEntries() 滤掉 session
 	// header，inMemory 会随机生成 id，需显式传入——/export jsonl 的 header、
@@ -290,6 +303,7 @@ export async function attach(opts = {}) {
 	};
 	try {
 		// run() 正常情况下永不返回（exit 劫持收尾）；then 分支只是兜底
+		_crumb("im-run");
 		void im.run().then(
 			() => !settled && settle({ code: 0 }),
 			(e) => !settled && settle(Promise.reject(e)),

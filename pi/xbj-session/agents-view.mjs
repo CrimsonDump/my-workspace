@@ -17,6 +17,12 @@
  * （2026-12-17 用户定）——恢复是用户显式操作（pibg send 唤醒 / pi
  * attach / pibg adopt），不归本视图；列表空时底栏给出找回路径。
  *
+ * 焦点恢复（2026-12-18 用户定）：从会话里退出（←）落到本视图时，光标钉在
+ * 刚退出的会话上，且该行名字后面带黄色 « 标记（重名也能认出「我从哪来」）。
+ * 三个入口都带焦点：takeover 客户端（pibg attach / 裸 pi 的 ←，传 socket
+ * 推 sid）、attachThenView（attach-client 直跑）、视图内 Enter 进出
+ * （enterSession 记 sid，返回后 refresh 重新对位——顺序变了也对）。
+ *
  * live 会话的状态是探活连接里 get_state 的实时值（流式中 / 空闲；同 pibg
  * list / list_session——registry 的 lastActivity 是 broker 滞后刷写的，
  * 探不到 isStreaming，之前的「全是 idle」就是这么来的）；idle 时长取
@@ -157,6 +163,7 @@ let rows = []; // 仅运行中的会话（snapshot 已过滤，无已停 / 失�
 let cursor = 0;
 let status = "";
 let renaming = null; // Ctrl+R 后非空：{ sid, old, buf } —— 底部状态行变内联输入框
+let focusSid = null; // 「刚从哪退出」的会话 id：行尾 « 标记 + 回视图时光标对位
 let attaching = false; // Enter→attach 整个分支的重入保护（只挡 Enter 再触发）
 // —— attach 生命周期的键所有权（修「← 后紧接 q 被吃、进程不退」：实测
 //    2026-12-17 pty 复现，旧守卫 if (attaching) return 把 ← 之后 ~90–140ms
@@ -254,7 +261,7 @@ function draw() {
 	lines.push(
 		renaming
 			? "\x1b[2J\x1b[H\x1b[1m pi agents\x1b[0m  \x1b[2m重命名：Enter 确认 · Esc 取消\x1b[0m"
-			: "\x1b[2J\x1b[H\x1b[1m pi agents\x1b[0m  \x1b[2m↑↓/jk 移动 · Enter/→/l 进入 · ← 返回 · q/Esc 退出 · r 刷新 · Ctrl+R 重命名 · Ctrl+X 强停（按两次）\x1b[0m",
+			: "\x1b[2J\x1b[H\x1b[1m pi agents\x1b[0m  \x1b[2m↑↓/jk 移动 · Enter/→/l 进入 · ← 返回 · q/Esc 退出 · r 刷新 · Ctrl+R 重命名 · Ctrl+X 强停（按两次）· \x1b[33m«\x1b[0m\x1b[2m 刚退出\x1b[0m",
 	);
 	lines.push("");
 	for (let i = 0; i < rows.length; i++) {
@@ -263,11 +270,13 @@ function draw() {
 		const mark = i === cursor
 			? (stopping ? "\x1b[31m!>\x1b[0m " : "\x1b[36m>\x1b[0m ")
 			: "  ";
+		// « = 刚退出的会话（焦点恢复）：名字后面黄色标记，重名行也能认出
+		const focus = e.sessionId === focusSid ? " \x1b[33m«\x1b[0m" : "";
 		// 实时状态来自探活连接里的 get_state（流式中 / 空闲，同 pibg list /
 		// list_session）；idle 时长来自 registry lastActivity（get_state 无此字段，
 		// broker 5s 节流刷写，与 pibg list 同源）。st === {}（通但未应答）退化为空闲。
 		const tag = st && st.isStreaming ? "\x1b[32m● 流式中\x1b[0m" : `\x1b[32m●\x1b[0m 空闲 ${fmtIdle(Date.now() - (e.lastActivity || e.spawnedAt || Date.now()))}`;
-		lines.push(`${mark}${e.name || e.sessionId}  ${tag}  \x1b[2m${e.sessionId}\x1b[0m`);
+		lines.push(`${mark}${e.name || e.sessionId}${focus}  ${tag}  \x1b[2m${e.sessionId}\x1b[0m`);
 	}
 	if (!rows.length) lines.push("  没有运行中的 pi 后台会话（已停的：pibg list 查 · pibg send <名> <消息> 唤醒；或裸 pi / pibg new 开新的）");
 	lines.push("");
@@ -303,9 +312,13 @@ function clearPendingStop() {
 	pendingStop = null;
 }
 
-const refresh = async () => {
+const refresh = async (pinFocus = false) => {
 	rows = await snapshot();
-	if (cursor >= rows.length) cursor = Math.max(0, rows.length - 1);
+	// pinFocus：把光标对回 focusSid 那行（enterSession 返回时用——中间顺序
+	// 可能变了；r 手动刷新不带，免得光标被拽走）
+	const fi = pinFocus && focusSid ? rows.findIndex((r) => r.e.sessionId === focusSid) : -1;
+	if (fi >= 0) cursor = fi;
+	else if (cursor >= rows.length) cursor = Math.max(0, rows.length - 1);
 	status = "";
 	draw();
 };
@@ -320,6 +333,7 @@ const refresh = async () => {
 // 会话后立刻 q」撞进旧守卫的丢弃窗口（q 后不退，2026-12-17 pty 复现）。
 async function enterSession(row) {
 	process.stdout.write("\x1b[?1049l\x1b[?25h");
+	console.error(`enter-trace ${Date.now()} enterSession → ${row?.e?.name}（attach-trace 面包屑见后续行）`); // 2026-12-18 Enter 卡死取证
 	inAttach = true;
 	imActive = true;
 	exitPending = false;
@@ -333,6 +347,7 @@ async function enterSession(row) {
 		}));
 	} catch (e) {
 		code = 1;
+		console.error(`enter-trace ${Date.now()} attach 出错: ${e?.stack || e}`);
 		status = `attach 出错：${String(e?.message || e).slice(0, 120)}`;
 	} finally {
 		imActive = false;
@@ -460,7 +475,8 @@ async function onData(buf) {
 				// 列表只剩运行中条目：无唤醒分支（已停不进列表，找回走
 				// pibg send / pi attach / pibg adopt，见文件头）
 				await enterSession(row);
-				await refresh();
+				focusSid = row.e.sessionId; // ← 退出回到列表时：光标 + « 都指着它
+				await refresh(true);
 			} finally {
 				attaching = false;
 			}
@@ -500,6 +516,8 @@ export async function attachThenView(opts = {}) {
 	inAttach = true;
 	imActive = true;
 	exitPending = false;
+	// 焦点恢复：记下刚退出的会话（socket 文件名即 sid），进视图时光标钉在它上
+	const exitSid = opts.socket ? path.basename(opts.socket).replace(/\.sock$/, "") : null;
 	let code = 0;
 	try {
 		({ code } = await attach({ ...opts, onTeardown: onAttachTeardown }));
@@ -522,13 +540,13 @@ export async function attachThenView(opts = {}) {
 	// off），视图需要 raw on（同 enterSession 的收尾）。
 	process.stdin.setRawMode(true);
 	process.stdin.resume();
-	await runAgentsView();
+	await runAgentsView(exitSid ? { focusSid: exitSid } : {});
 	// runAgentsView 挂好 stdin 监听即返回（事件循环归视图，退出由它的
 	// finishExit 直接 process.exit(0)）——这里挂住等它，返回即跟随退出。
 	await new Promise(() => {});
 }
 
-async function main() {
+async function main(focusFrom = null) {
 	if (!process.stdout.isTTY || !process.stdin.isTTY) {
 		plainPrint(await snapshot());
 		return;
@@ -538,6 +556,12 @@ async function main() {
 	// 这里是不花钱的 no-op
 	void preload().catch(() => {});
 	rows = await snapshot();
+	// 焦点恢复：从会话退出落到本视图时，光标钉在刚退出的会话上（takeover /
+	// attachThenView 传入；找不到（已停/失联被过滤）就退回首行）
+	if (focusFrom) {
+		const i = rows.findIndex((r) => r.e.sessionId === focusFrom);
+		if (i >= 0) cursor = i;
+	}
 	process.stdout.write("\x1b[?1049h\x1b[?25l");
 	process.stdin.setRawMode(true);
 	draw();
@@ -546,11 +570,13 @@ async function main() {
 
 // 可导出的入口（attach-client r-fix 起用）：终端路径 attach 退出（← 等）后
 // 进程内转入本视图（CC 同款：会话退出 → 会话列表 → Enter 再进）。
+// focusSid：刚退出的会话（« 标记 + 光标对位，重名也能认出从哪来）。
 // 注意生命周期：本函数挂好 stdin 监听器即返回（事件循环归视图），真正的
 // 退出由 finishExit 直接 process.exit(0)（q/Esc）——调用方 await 它得到
 // 的不是「视图结束」，不能跟着退进程（attach-client main 里的挂住注释）。
-export async function runAgentsView() {
-	return main();
+export async function runAgentsView(opts = {}) {
+	if (opts.focusSid) focusSid = opts.focusSid;
+	return main(opts.focusSid || null);
 }
 
 // argv[1] 要 realpath（~ 是符号链接：node 的 import.meta.url
