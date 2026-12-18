@@ -1149,7 +1149,14 @@ class Broker:
             self._client_send(conn, line)
 
     def _client_send(self, conn: socket.socket, line: bytes) -> None:
-        """向单个客户端投递一行（广播与定向响应共用；背压写不进就排队）。"""
+        """向单个客户端投递一行（广播与定向响应共用；背压写不进就排队）。
+        背压语义（2026-12-18 根因修复）：非阻塞 send 的 BlockingIOError
+        = 对端读得慢、内核发送缓冲满——这是**正常背压**，排队等
+        EVENT_WRITE 决不能 drop。旧代码把它当死连接 drop（drop 关闭
+        conn，客户端看到 FIN 断连）：六次「与会话的连接已断开」全是它
+        （流式大消息时 TUI 渲染慢 / attach 初始拉取 1MB 历史时客户端
+        还在 boot，缓冲一满就被杀）。真正的死连接 = send 的
+        BrokenPipe/Reset/OSError，照旧 drop。"""
         c = self.clients.get(conn)
         if c is None:
             return
@@ -1157,14 +1164,17 @@ class Broker:
             if c.out:
                 c.out += line
             else:
-                n = conn.send(line)
-                if n < len(line):
-                    c.out += line[n:]
+                try:
+                    n = conn.send(line)
+                    if n < len(line):
+                        c.out += line[n:]
+                except BlockingIOError:
+                    c.out += line  # 缓冲满：排队（EVENT_WRITE 冲刷）
             if len(c.out) > CLIENT_OUT_CAP:
                 self.drop_client(conn, "backlog overflow")
                 return
             self.reregister_client(conn)
-        except (BrokenPipeError, ConnectionResetError, BlockingIOError, OSError):
+        except (BrokenPipeError, ConnectionResetError, OSError):
             self.drop_client(conn, "send error")
 
     def reregister_client(self, conn: socket.socket) -> None:
@@ -1185,7 +1195,9 @@ class Broker:
             n = conn.send(bytes(c.out))
             if n:
                 del c.out[:n]
-        except (BrokenPipeError, ConnectionResetError, BlockingIOError, OSError):
+        except BlockingIOError:
+            return  # 缓冲仍满（select 假唤醒等）：等下轮 EVENT_WRITE，不 drop
+        except (BrokenPipeError, ConnectionResetError, OSError):
             self.drop_client(conn, "send error")
             return
         if not c.out:

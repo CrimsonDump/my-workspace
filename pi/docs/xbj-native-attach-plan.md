@@ -322,3 +322,21 @@ exit(1) → rejection 逃逸 → dump），一并有份。
   sock-end/error/close 与本端 close() 调用栈记到
   `$XBJ_SESSION_BROKER_DIR/attach-forensics-<pid>.log`，下次发生对照两
   端日志即可定位（监控挂件 parity/monitor-attach.mjs 可常驻对照）。
+
+### 根因闭环（同日稍后，broker 背压误杀）
+
+四次交付遗留的「触发源未定」当天破案：六次断连的根因**不在客户端**——
+bg_broker 的 `_client_send` 把非阻塞 send 的 **BlockingIOError 当死连接
+drop**（drop 关闭 conn → 客户端看到 FIN → 断连兜底触发）。而
+BlockingIOError 是**正常背压**：客户端读得慢（流式大消息时 TUI 在渲染）、
+内核发送缓冲满（wmem_default=212992B）。attach 后 1 秒内暴毙那次同理：
+初始拉取 ~1MB 历史，客户端还在 boot，缓冲一满即被误杀。
+
+定位链：断连取证（attach-forensics 的 sock-end=对端 FIN + 客户端无本地
+close）→ 对照监控客户端（纯读者，从不被杀）→ 慢读者复现（500×get_state
+不读 3s：未修复时第 ~94 个响应断开，恰为 212992B 缓冲的容量）。
+
+修复：`_client_send` / `flush_client_writes` 里 BlockingIOError 排队进
+c.out 等 EVENT_WRITE 冲刷，不 drop；真正的死连接（BrokenPipe/Reset/
+OSError）照旧 drop。回归：parity b18-slowreader（arm-B 全量 22/22）。
+断连取证保留——再出问题两端日志可直接对时。

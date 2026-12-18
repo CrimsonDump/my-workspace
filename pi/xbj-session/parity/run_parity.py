@@ -719,6 +719,30 @@ def run_arm_b(agent, broker, wd, logs, res: Results, only=None):
                 s17.close()
             run([PIBG, "stop", "parity-b17"], env=env, cwd=wd, check=False, timeout=30)
 
+    # b18 慢读者（2026-12-18 根因修复验收）：broker 对背压（非阻塞 send 的
+    # BlockingIOError）必须排队等 EVENT_WRITE，不得 drop。修复前：客户端读得慢
+    # （流式大消息渲染 / attach 初始拉取 1MB 历史）把发送缓冲撑满，下一次
+    # send 撞 EAGAIN 被当死连接 drop——客户端看到 FIN 断连。当天六次
+    # 「与会话的连接已断开」全是它（含 attach 后 1 秒内暴毙那种）。纯子进程
+    # 用例（无需 pty）：慢读者连发 500 个 get_state 且 3s 不读，必须存活并
+    # 收齐全部响应（未修复时第 ~94 个响应就把连接断了，恰为内核发送缓冲
+    # 212992B 的大小）。
+    if want("b18-slowreader"):
+        r18 = run([PIBG, "new", "--brief", "--name", "parity-b18", "--cwd", wd, "--", "你好"],
+                  env=env, cwd=wd, check=False)
+        if r18.returncode != 0:
+            res.check("b18-slowreader", False, f"pibg new parity-b18 失败: {r18.stderr.strip()[:120]}")
+        else:
+            reg = json.load(open(os.path.join(broker, "registry.json")))
+            e18 = next(x for x in reg if x.get("name") == "parity-b18")
+            rr = subprocess.run(
+                [sys.executable, os.path.join(HERE, "slow_reader.py"), e18["socket"], "500", "3"],
+                capture_output=True, text=True, timeout=180,
+            )
+            res.check("b18-slowreader", rr.returncode == 0,
+                      (rr.stdout.strip() or rr.stderr.strip())[:160])
+            run([PIBG, "stop", "parity-b18"], env=env, cwd=wd, check=False, timeout=30)
+
     # 收尾：停会话（幂等）
     run([PIBG, "stop", name], env=env, cwd=wd, check=False, timeout=30)
 

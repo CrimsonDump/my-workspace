@@ -248,3 +248,13 @@ sid>` 不双开（无新条目、返回宿主条）→ 活宿主仍可投递）�
 
 同日另一修复（takeover 断连崩溃的 exit 契约）见
 pi/docs/xbj-native-attach-plan.md 四次交付。
+
+## broker 背压契约（2026-12-18 根因修复）
+
+`_client_send` / `flush_client_writes`：非阻塞 send 的 **BlockingIOError
+= 正常背压**（客户端读得慢、内核发送缓冲满），**排队进 c.out、等
+EVENT_WRITE 冲刷，绝不 drop**；只有 BrokenPipe/ConnectionReset/OSError
+（对端真死了）才 drop。累积上限仍是 CLIENT_OUT_CAP=10MB（backlog
+overflow 才杀）。修复前把背压当死连接 drop，是当天六次
+「与会话的连接已断开」的根因（含 attach 初始拉取 1MB 历史时 1 秒内
+暴毙）。回归：parity b18-slowreader。

@@ -78,6 +78,7 @@ python3 run_parity.py --keep         # 保留上次目录（调试用）
 | b15-hostfx | host 侧 UI 转发（layer-2） | 模型调 fx_ui → `fx-host-notify-可见`（relay 渲染）+ `fx-host-notify=shown`（工具结果） |
 | b16-disconnect | 断连兜底（2026-12-18 修复验收） | broker SIGTERM → `与会话的连接已断开` 可见 + 客户端退出码 1 + **无 Node fatal dump**（修复前：exit 劫持把 exit(1) 变 rejection 抛回，pi 的 main 不接 → 崩栈，用户三连崩；触发源追查见设计稿四次交付） |
 | b17-switch-track | 双开防线（2026-12-18 修复验收） | attach 中 `/new` 切会话 → registry.currentSessionId 上报（新 sid 不成条目）→ `pibg wake <新sid>` 不收编双开（返回宿主条）→ 活宿主仍可投递（修复前：/new 后 pi -c 把新会话收编成第二个宿主，双进程写同一文件） |
+| b18-slowreader | broker 背压（2026-12-18 根因修复验收） | 慢读者 500×get_state 不读 3s：存活 + 收齐全部响应（修复前：第 ~94 个响应被 drop 断开——BlockingIOError 被当死连接，恰为 212992B 发送缓冲；当天六次断连的根因） |
 
 ### arm-C 基线 case（2026-12-17 二次交付，agents-view 直构路径）
 
