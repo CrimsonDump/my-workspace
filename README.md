@@ -5,7 +5,7 @@
 - **pi/** —— [pi coding agent](https://github.com/earendil-works/pi-coding-agent) 的扩展、技能、搜索工具配置
 - **zellij/** —— zellij 终端复用器配置
 - **zellij-claude-status/** —— zellij 插件（Rust → wasm）：pane 标题和 tab 名上显示每个 claude 会话在跑还是在等你
-- **cc/** —— Claude Code 侧的工具：[`zcc`](./cc/zcc/)，新开的后台会话自动进 zellij pane（zpi 自动开 pane 的 CC 版）
+- **cc/** —— Claude Code 侧的工具：[`zcc`](./cc/zcc/)，新开的后台会话自动进 zellij pane（与 zpi 同规则；zpi 已退役，规则仍在 zcc 内实现）
 
 这不是（只是）pi 插件仓：整个仓同时注册为一个 pi package（见 `package.json`，指向 `pi/extensions`、`pi/vendor/pi-web-search-lite`、`pi/skills`），zellij 部分由 install.sh 安装到 `~/.config/zellij/`。
 
@@ -20,9 +20,9 @@ install.sh 幂等、可重复运行，做的事：
 
 1. `pi install <本仓绝对路径>` —— extensions + skill-creator + vendor 的 pi-web-search-lite 注册为本地 package。本地 package 从仓库路径直接加载、不拷贝，改完代码 `/reload` 即生效。
 2. pi-web-search-lite（已 vendor 进本仓，见下）：若有旧的 `npm:pi-web-search-lite` 安装则自动移除（避免重复注册工具）；`npm install` 装 undici；写入 / 对齐配置。
-3. zpi 运行时配置：`~/.pi/agent/zpi/config.json` 不存在时写入模板（`zellijSession=main` 等；已存在不动）。
-4. pi 键位与全局指令：`~/.pi/agent/keybindings.json`、`~/.pi/agent/AGENTS.md` 分别软链到本仓 `pi/keybindings.json`、`pi/AGENTS.md`（已有实体文件不动）。`pi/AGENTS.md` 随本仓公开，只放通用的行为规则；和机器、组织相关的规则写在它第一行指向的 `~/.claude/CLAUDE.md`（不入仓）。
-5. zellij：已有 `~/.config/zellij/config.kdl` 先备份，再安装本仓版本和 `zellij_se.sh`；若检测到 zellij-claude-status（独立项目，不在本仓）就跑它的 `install.py` 把 Alt q 等注入回来。
+3. xbj-session（后台 pi 会话，socket 版）：`~/.pi/agent/xbj-session/config.json` 不存在时写入模板（idle 超时 / maxDepth / stopped 保留期；已存在不动）；`pibg` 软链到 `~/.local/bin/pibg`（改仓内代码即时生效）；`pi` wrapper 装为 `~/.local/bin/pi`（原启动器首装备份 `pi.fg-legacy`；wrapper 与 pibg 必须同为 socket 版，zpi/zellij 托管版已退役）；`pi-bgd` 中央协调器加 crontab 保活行（每分钟拉起，flock 单例，幂等不重复加）。裸交互 `pi` 与交互续会 `pi -c` / `pi --session-id X` / `pi -r`（纯形状）默认后台托管（spawn / adopt / 唤醒 + attach，退出即走、会话照跑，绝不双开；`pi -r` 用自家选择器列 cwd 会话 + 托管三态，选中经 ensure_hosted 进托管）；`XBJ_SESSION=0` 前台直跑。
+4. pi 键位与全局指令：`~/.pi/agent/keybindings.json`、`~/.pi/agent/AGENTS.md`、`~/.pi/agent/SYSTEM.md` 分别软链到本仓 `pi/keybindings.json`、`pi/AGENTS.md`、`pi/SYSTEM.md`（已有实体文件不动）。`pi/AGENTS.md` 随本仓公开，只放通用的行为规则；和机器、组织相关的规则写在它第一行指向的 `~/.claude/CLAUDE.md`（不入仓）。`pi/SYSTEM.md` 是自定义系统提示词开头（「你是pi」三行 + 占位符），`xbj-system.ts` 扩展每轮把 `{{readme}}`/`{{sessionFile}}` 填成真值；删软链即回 pi 默认提示词。
+5. zellij：已有 `~/.config/zellij/config.kdl` 先备份，再安装本仓版本和 `zellij_se.sh`；若以前装过 claude-status（旧 config.kdl 里有它的标记注释）且本仓有编译产物 `zellij-claude-status/dist/zellij-claude-status.wasm`（不入仓，`scripts/build.sh` 构建），就跑它的 `install.py` 把 Alt q 等注入回来。
 6. zcc：`~/.claude/zcc/config.json` 不存在时写入模板；crontab 加一行每分钟保活 watcher（已有则不动）。详见 [`cc/zcc/README.md`](./cc/zcc/README.md)。
 
 装完一般还差一步：编辑 `~/.pi/agent/pi-web-search-lite/config.json`，填 DeepSeek key（或 `export DEEPSEEK_API_KEY`，环境变量优先于文件）、按机器填 proxy。
@@ -35,12 +35,13 @@ install.sh 幂等、可重复运行，做的事：
 |---|---|
 | [`auto-mem.ts`](./pi/extensions/auto-mem.ts) | 跨会话持久记忆：按项目 cwd 分桶的 MEMORY.md 注入 system prompt，`/memory` 开整理会话；设计与运行一周的评估见 [`pi/docs/auto-mem-design.md`](./pi/docs/auto-mem-design.md)。作者本机 2026-12-16 起停用，理由见该文 §12 |
 | [`xbj-compact/`](./pi/extensions/xbj-compact/) | 接管上下文压缩（默认关）：像 Claude Code 一样，压缩这一轮就是主对话的下一轮、末尾多一条写 Summary 的消息（接得上服务端前缀缓存），发不成就让 pi 默认压缩写正文；用户原话、接手须知（先重读本会话改过的文档、否决过的不选回去）由程序附上，模型照 [`prompt.md`](./pi/extensions/xbj-compact/prompt.md) 写 Summary；原 `compact-guard` 已并入；改指令只改这个文件，整个文件原样就是发给模型的那条消息，程序不检查内容；这一轮可以读写文件、跑命令（比如先把交接写进文档），跑到模型自己停下；设计与离线回放见 [`pi/docs/xbj-compact-plan.md`](./pi/docs/xbj-compact-plan.md) |
-| [`expand-tool-output.ts`](./pi/extensions/expand-tool-output.ts) | TUI 里把截断的工具输出原地展开到全量 |
-| [`zpi/`](./pi/extensions/zpi/) | 把子 pi 会话编排进专属 zellij 会话：`zpi_open` / `zpi_send` / `zpi_list` / `zpi_close`，idle 自动回收，会话文件保留可恢复 |
+| [`expand-tool-output.ts`](./pi/extensions/expand-tool-output.ts) | TUI 里把截断的工具输出原地展开到全量。开关是全局的（= ctrl+o），启动横幅 [Context]/[Skills]/[Prompts]/[Extensions] 各区块也随之展开成路径树；想收按 ctrl+o，想默认收起须在 settings.json 过滤掉本扩展（代价：工具输出也默认收起） |
+| [`xbj-session/`](./pi/extensions/xbj-session/) | 子 pi 会话编排：`open_session` / `send_msg`（可 `waitReply` 等回复）/ `list_session` / `close_session` + CLI `pibg` / `pi-bgd`。后台会话 = detached bg-broker 托管的无头 `pi --mode rpc`（unix socket 收发，与 zellij 无关），裸交互 `pi` 默认走同一托管（attach 完全体 TUI），闲置（无 attach 客户端 + 事件流静默）自动停止、投递即唤醒，会话文件保留可恢复；设计文档 [`pi/docs/xbj-session-design.md`](./pi/docs/xbj-session-design.md)。旧 zpi（zellij 托管版）已退役归档在 [`pi/extensions/zpi/`](./pi/extensions/zpi/) |
+| [`xbj-system.ts`](./pi/extensions/xbj-system.ts) | 把自定义系统提示词开头（SYSTEM.md）里的占位符填成真值：`{{readme}}` → pi 官方 README 路径、`{{sessionFile}}` → 本会话 transcript 文件（每轮重填，跟着 /new / /resume / /fork 走；未知占位符原样保留） |
 | [`what-model-sees/`](./pi/extensions/what-model-sees/) | `/seen`：站在模型视角查看发出去的一切——system prompt、工具声明、完整对话、原始 wire payload，带 diff |
 
-注意：**auto-mem 依赖 zpi**（`/memory` 读 zpi 配置并用 zellij 开 pane）；单独取用 auto-mem 时记忆注入不受影响，但 `/memory` 不可用。
-zpi 的运行时配置 `~/.pi/agent/zpi/config.json`（`zellijSession=main` 等，模板在 `pi/zpi/config.template.json`，install.sh 首装写入）；其余运行时状态都在仓库之外（`~/.pi/agent/zpi/registry.json`、`~/.pi/agent/memory/`、`<project>/.pi/what-model-seens/`）。
+注意：auto-mem 的 `/memory`（开整理 pane）依赖**已退役的** zpi（读它的配置、用 zellij 开 pane），现不可用；单独取用 auto-mem 时记忆注入不受影响。
+xbj-session 的运行时状态都在仓库之外（`~/.pi/agent/xbj-session/`：registry、config、socket、日志，模板在 `pi/xbj-session/config.template.json`，install.sh 首装写入）；其余同前（`~/.pi/agent/memory/`、`<project>/.pi/what-model-seens/`）。旧 zpi 的运行时目录 `~/.pi/agent/zpi/` 留在原地不动（zcc 仍共用其 place.lock）。
 
 ### 技能（pi/skills）
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# my-workspace 一键安装：pi（extensions / skill-creator / vendor 的 pi-web-search-lite / zpi 运行时配置）+ zellij 配置 + CC 的 zcc。
+# my-workspace 一键安装：pi（extensions / skill-creator / vendor 的 pi-web-search-lite / xbj-session 运行时配置与 CLI）+ zellij 配置 + CC 的 zcc。
 # 幂等，可重复运行；已存在的配置会先备份。仓库放在哪个路径都行（pi package 按本仓绝对路径注册）。
 set -euo pipefail
 
@@ -56,17 +56,54 @@ else
     warn "还差一步：编辑 $CFG，填 deepseek 的 key（或 export DEEPSEEK_API_KEY，环境变量优先）、按机器填 proxy（直连机器留 \"\"）"
 fi
 
-# ---------- pi：zpi 运行时配置（首装写入，已有则不动） ----------
-ZCFG="$HOME/.pi/agent/zpi/config.json"
-if [ ! -f "$ZCFG" ]; then
-    mkdir -p "$(dirname "$ZCFG")"
-    cp "$REPO/pi/zpi/config.template.json" "$ZCFG"
-    say "zpi：已写入 $ZCFG（zellijSession=main；registry 等运行时状态仍在仓外）"
+# ---------- pi：xbj-session 运行时配置 + pibg CLI + pi wrapper ----------
+# 后台 pi 会话 = detached bg-broker + unix socket（pi/extensions/xbj-session/），
+# zpi（zellij 托管版）已退役归档。pibg 与 pi wrapper 必须同为 socket 版：
+# wrapper 的 zellij 托管路径已删，两者一起装才一致（混装会在交互启动路径上挂掉）。
+XCFG="$HOME/.pi/agent/xbj-session/config.json"
+if [ ! -f "$XCFG" ]; then
+    mkdir -p "$(dirname "$XCFG")"
+    cp "$REPO/pi/xbj-session/config.template.json" "$XCFG"
+    say "xbj-session：已写入 $XCFG（idle 超时 / maxDepth / stopped 保留期；registry、socket、日志同目录）"
 else
-    say "zpi：$ZCFG 已存在，未动"
+    say "xbj-session：$XCFG 已存在，未动"
+fi
+mkdir -p "$HOME/.local/bin"
+# 软链而非拷贝：改仓内 pibg 即时生效（pibg 自带 realpath 解析，软链安装可用）
+ln -sfn "$REPO/pi/xbj-session/pibg" "$HOME/.local/bin/pibg" \
+    && say "pibg：软链到 ~/.local/bin/pibg（CC 会话 / shell 向后台会话收发消息；扩展四工具也走它）" \
+    || warn "pibg：软链到 ~/.local/bin 失败"
+# pi wrapper（socket 版启动器，第 4 步起裸交互默认 spawn broker + attach）：
+# 仅在本机布局满足其硬编码路径时安装；原启动器首次备份为 pi.fg-legacy
+# （已存在则不覆盖）
+if [ -x "$HOME/.local/pi-node/bin/node" ] && [ -f "$HOME/.local/lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js" ]; then
+    if [ -f "$HOME/.local/bin/pi" ] && [ ! -e "$HOME/.local/bin/pi.fg-legacy" ]; then
+        cp "$HOME/.local/bin/pi" "$HOME/.local/bin/pi.fg-legacy"
+        say "pi wrapper：原启动器已备份到 ~/.local/bin/pi.fg-legacy"
+    fi
+    install -m 755 "$REPO/pi/xbj-session/pi-wrapper" "$HOME/.local/bin/pi" \
+        && say "pi wrapper：已安装到 ~/.local/bin/pi（裸交互默认后台托管：spawn broker + attach，退出即走、会话照跑；XBJ_SESSION=0 前台直跑）" \
+        || warn "pi wrapper：安装失败"
+else
+    warn "pi wrapper：本机无 ~/.local/pi-node/bin/node 或 pi bundle，跳过安装（注意 pibg 与 wrapper 须同为 socket 版）"
 fi
 
-# ---------- pi：keybindings + 全局 AGENTS.md（canonical 在本仓，软链进 agent 目录；keybindings 改完 /reload 生效） ----------
+# ---------- xbj-session：pi-bgd 中央协调器（cron 保活，flock 单例） ----------
+# 对账 registry↔socket、idle 停止（无 attach 客户端 + 事件流静默）、
+# stopped 过期除名；pi-bgd 挂了会话照跑，下一分钟 cron 拉起自愈。
+if command -v crontab >/dev/null 2>&1 && [ -x /usr/bin/python3 ]; then
+    PBLINE="* * * * * /usr/bin/python3 -I $REPO/pi/xbj-session/pi-bgd watch >> $HOME/.pi/agent/xbj-session/pi-bgd.log 2>&1"
+    if crontab -l 2>/dev/null | grep -qF "$REPO/pi/xbj-session/pi-bgd watch"; then
+        say "pi-bgd：crontab 已有 watcher 行，未动"
+    else
+        { crontab -l 2>/dev/null || true; echo "$PBLINE"; } | crontab -
+        say "pi-bgd：crontab 已加 watcher 行（每分钟保活，单例；一轮内开始工作）"
+    fi
+else
+    warn "pi-bgd：无 crontab 或 /usr/bin/python3；手动常驻：python3 $REPO/pi/xbj-session/pi-bgd watch"
+fi
+
+# ---------- pi：keybindings + AGENTS.md + SYSTEM.md（canonical 在本仓，软链进 agent 目录；keybindings 改完 /reload 生效） ----------
 link_agent_file() {
     local name="$1"
     local dst="$HOME/.pi/agent/$1" src="$REPO/pi/$1"
@@ -81,6 +118,8 @@ link_agent_file() {
 }
 link_agent_file keybindings.json
 link_agent_file AGENTS.md
+# SYSTEM.md = 自定义系统提示词开头（{{readme}}/{{sessionFile}} 占位符由 xbj-system.ts 扩展填值；删软链即回 pi 默认提示词）
+link_agent_file SYSTEM.md
 
 # ---------- zellij ----------
 ZD="$HOME/.config/zellij"
