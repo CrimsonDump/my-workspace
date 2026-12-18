@@ -58,7 +58,7 @@ fi
 
 # ---------- pi：xbj-session 运行时配置 + pibg CLI + pi wrapper ----------
 # 后台 pi 会话 = detached bg-broker + unix socket（pi/extensions/xbj-session/），
-# zpi（zellij 托管版）已退役归档。pibg 与 pi wrapper 必须同为 socket 版：
+# zpi（zellij 托管版）已删除（2026-12-18，git 历史可考）。pibg 与 pi wrapper 必须同为 socket 版：
 # wrapper 的 zellij 托管路径已删，两者一起装才一致（混装会在交互启动路径上挂掉）。
 XCFG="$HOME/.pi/agent/xbj-session/config.json"
 if [ ! -f "$XCFG" ]; then

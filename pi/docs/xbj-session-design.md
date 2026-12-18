@@ -46,8 +46,9 @@
    - broker：python3（本机无 socat 依赖顾虑），setsid 脱离，`XBJ_SESSION_BROKER_DIR` 可覆盖（测试用隔离目录）
    - registry 生命周期逻辑**当晚已写在 zpi/index.ts**（stopped/wake/retention 14 天/parent），已搬进新包，字段去掉 paneId/tabId，加 socket 路径与 parent sid
 2. **新包 `pi/extensions/xbj-session/` 四工具切 socket；zpi 退役** ✅（2026-12-16
-   完成）；zpi 归档在
-   `pi/extensions/zpi/`（index.ts → index.ts.retired，README 顶部退役横幅，zellij 踩坑记录保留）；auto-mem 的 /memory 依赖 zpi 开 pane——用户 2026-12-16 已停用 auto-mem（见其未提交改动），无碍
+   完成）；zpi 已于 2026-12-18 删除（git 历史可考；zellij 托管阶段的踩坑记录
+   见本文末「归档」节）；auto-mem 的 /memory 依赖 zpi 开 pane——用户
+   2026-12-16 已停用 auto-mem（理由见 auto-mem-design.md §12），无碍
 3. **`pi --attach` 完全体客户端** ✅（2026-12-16 完成）
    - 路线拍板：**RPC 通道背书的 AgentSessionRuntime 适配层**（非组件拼装）：InteractiveMode
      构造只吃一个 runtimeHost（dist/main.js:868 同款接线），客户端给 RemoteRuntime ——
@@ -210,7 +211,7 @@
 - **已交付**：六步施工 + 三轮修补全部完成并提交（59d82c9 → 91f5954 共 5 个 xbj-session 提交，其后另有 /seen 直构崩溃修复、zcc 标题愈合等修补）。所有交互 pi 会话默认后台托管可 attach（纯/组合形状/带 flag 裸起/--session 全收编，透传类口径见 extensions/xbj-session/README「组合形状与 flag 转发」）。/seen 在两条进入路径（pibg attach、pi agents→Enter）均验证可用；Ctrl+X 强停二次确认。2026-12-18 已过内容审查（脱敏、过时信息清理）并 push。
 - **测试纪律**：一切改动以 parity 对拍为准（pi/xbj-session/parity/，fake 模型服务 零额度，三臂 A 原生/B takeover/C agents-view 直构）；真 pi 调用 ≤1-2 条「只回复两个字」，勿断言模型用词。改公共文件后立即 node --check。
 - **派工纪律**：按活并行、不按文件划分（edit 工具天然区域合并）；git worktree 可用（基线已提交）。
-- **用户裁定（勿翻案）**：agent 无关总线化重构（CC adapter 等）先不做；agents view 只显示运行中（已停/失联恢复走 pibg send / pi attach，不进视图）；Ctrl+X 二次确认；maxDepth=3；无斜杠命令。
+- **用户裁定（勿翻案）**：agent 无关总线化重构（CC adapter 等）先不做；agents view 只显示运行中（已停/失联恢复走 pibg send / pi attach，不进视图）；Ctrl+X 二次确认；maxDepth=3；无斜杠命令；attach 的退出键 = ← 空编辑器（CC 同款）——Ctrl+Z 被否（pi 默认绑 app.suspend，SIGTSTP 会挂起整个前台进程组、含 agents-view 父进程，语义冲突）。
 - **逃生口**：XBJ_SESSION=0（旧名 PI_BG=0）= 前台直跑；XBJ_SESSION_ATTACH_CLIENT=legacy = 旧影子客户端（仅验证用）。
 - **已知限制 11 条**：pi/docs/xbj-native-attach-plan.md §三（/tree、/import、!cmd 非流式等，含 /seen 捕获数据已修——磁盘加载已实现）。
 - **遗留小项（不阻塞）**：pibg send 唤醒不记 parentSid（被唤醒方 send_msg(parent) 不可用，按名直发可绕）；长会话 get_entries 增量重放；agents-view 首绘 ~0.7s；pi 原生不渲染历史压缩块（对拍确认与原生一致，非漏，改它需上游）。

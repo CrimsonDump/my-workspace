@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """zcc — give every new or revived Claude Code background session its own zellij pane.
 
-Claude Code counterpart of zpi's auto-pane behaviour (pi/extensions/zpi):
+Claude Code counterpart of zpi's auto-pane behaviour (zpi deleted 2026-12-18;
+see git history):
 
   * A singleton watcher (`zcc.py watch`, kept alive by a once-a-minute cron
     line; a flock makes extra copies exit at once) polls ~/.claude/jobs/ for
@@ -82,8 +83,8 @@ CLOSED_PATH = STATE_DIR / "closed.json"  # jobs whose panes were closed on reque
 LOG_PATH = STATE_DIR / "zcc.log"
 LOCK_PATH = STATE_DIR / "watch.lock"
 # Serializes pane placement (list panes -> pick tab -> run -> pane visible) with
-# zpi's placePane (pi/extensions/zpi/index.ts, PLACE_LOCK) and the pi job runner:
-# same file in all of them, change it together.
+# the pi job runner (and historically zpi's placePane — zpi deleted, git
+# history): same file in all of them, change it together.
 PLACE_LOCK = HOME / ".pi" / "agent" / "zpi" / "place.lock"
 
 DEFAULT_CONFIG = {

@@ -77,7 +77,7 @@
   （客户端调 InteractiveMode 同名私有方法渲染）。`--message`（可重复）＝
   初始消息序列。已知降级面（/tree、/import、/reload、/scoped-models、
   !cmd 非流式、cycleModel 反向、扩展自定义 footer/header/组件/快捷键）见
-  plan 文档 §一.7；`/export jsonl` 第 4 步改为客户端实现（内存
+  `pi/docs/xbj-native-attach-plan.md` §三；`/export jsonl` 第 4 步改为客户端实现（内存
   sessionManager 走宿主同一段序列化代码，导出与原生字节同构）。
 - `pi/xbj-session/pi-wrapper` — `~/.local/bin/pi` 启动器（第 4 步定型，
   第 5 步补续会话，第 6 步组合形状）：裸交互 `pi [消息/flag]`
@@ -215,8 +215,8 @@ install.sh 的 xbj-session 段落：config 模板首装写入；`pibg` **软链*
 `~/.local/bin/pi`（原启动器备份 `pi.fg-legacy`，已存在不覆盖）；pi-bgd
 的 cron 保活行（每分钟，flock 单例，幂等不重复加）。**pibg 与 wrapper
 必须同为 socket 版**：旧 zellij 托管 wrapper + 新 pibg 混装会在交互启动
-路径上挂掉（第 1 步踩过、第 2 步收口）。zpi 扩展已归档
-（`pi/extensions/zpi/index.ts.retired`，pi 不再加载）。
+路径上挂掉（第 1 步踩过、第 2 步收口）。zpi 扩展已删除
+（2026-12-18，git 历史可考）。
 
 ## 测试证据
 
@@ -321,6 +321,7 @@ broker 重启 pi 用同一 argv、后续 `pi attach` / `pibg send` 唤醒沿用�
   当前 cwd 新建同 id 会话；托管版找到全局唯一匹配时 adopt 它（cwd=会话
   自己的 cwd）——避免产生两份同 id 会话，属有意偏离原生，见设计文档第
   5 步。
+- **← 退出 attach 的边界**：只在默认编辑器聚焦且为空时触发（斜杠选择器/对话框占编辑器槽时 ← 照旧给组件；alt/ctrl+left 词移动不受影响）；快速连按合并成的 chunk（如 "\x1b[D\x1b[D"）不触发精确匹配，再按一次即可。
 - **agents-view 的 attach 退出与按键竞争**（已处理）：attach 前预装 stdin 监听
   + 键所有权状态机（attach 期间暂存按键、正常退出后进程内转本视图，与
   enterSession 同一条状态机路径，见 agents-view.mjs 头注释的 stdin 契约——
@@ -331,7 +332,7 @@ broker 重启 pi 用同一 argv、后续 `pi attach` / `pibg send` 唤醒沿用�
   attach 错过 message_start 时该条流式增量丢弃、等 message_end 终态（T3 已验
   证重 attach 历史完整）。裸 `pi <消息>` 的首条消息在 attach 后由原生
   initialMessage 路径提交，不存在这个窗口。
-- attach 客户端降级面（无 RPC 对应，方案文档 §一.7）：**/tree**（leaf 导航
+- attach 客户端降级面（无 RPC 对应，`pi/docs/xbj-native-attach-plan.md` §三）：**/tree**（leaf 导航
   是宿主侧状态，明确报错）、**/import**（宿主侧导入，明确报错）、**/reload**
   （宿主侧扩展重载，明确报错）、/scoped-models（宿主启动参数，客户端只读）、
   !cmd 非流式（RPC bash 只有终态）、cycleModel 反向（本地快照算）、扩展自

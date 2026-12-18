@@ -1,6 +1,6 @@
 # zcc — 新开 / 续起的 Claude Code 后台会话自动进 zellij pane
 
-zpi「新会话自动开 pane、每 tab 上限 8、满了往后开新 tab」在 Claude Code 侧的对应物。
+新会话自动开 pane、每 tab 上限 8、满了往后开新 tab。auto-pane 规则承自 pi 侧的 zpi（2026-12-18 已删，git 历史可考）。
 CC 没有 pi 那样的扩展钩子能接管「开会话」这一步，所以做成一个常驻 watcher：盯 `~/.claude/jobs/`，
 一出现新的后台会话（`claude --bg …`、各种脚本 / 别的会话起的），或已有的会话被续起（`claude respawn`、停掉后又被拉起），
 就在 zellij 会话里开一个 pane 跑 `claude attach <job>`。
@@ -11,9 +11,9 @@ CC 没有 pi 那样的扩展钩子能接管「开会话」这一步，所以做�
 |---|---|
 | 新后台会话 | 在 `zellijSession`（默认 `main`）里开 pane 跑 `claude attach <job>`，pane 用 close-on-exit |
 | 已有会话续起 | 同上。判据是 `~/.claude/daemon/roster.json` 里这个任务的活 worker 进程是新的（从没有到有，或 pid 变了）：`claude respawn`、停掉（`claude stop` / supervisor 闲置停）后又被拉起都算。用户自己在 shell pane 里 `claude attach <id>` 拉起的，这个 pane 的前台命令就是 attach，按下一行跳过。watcher 启动时在跑的 worker 是基线，不回头补；只补启动前 2 分钟内起来的 |
-| 往哪个 tab | 按位置找第一个「终端 pane 数 < `maxPanesPerTab`」的 tab：该 tab 的**所有**终端 pane 都算，平铺和浮动、不管谁开的（手动、zpi、zcc）；插件 pane 和被 in-place 替换而隐藏的 pane 不算。都满了开新 tab `cc-N`。规则和 zpi 相同 |
+| 往哪个 tab | 按位置找第一个「终端 pane 数 < `maxPanesPerTab`」的 tab：该 tab 的**所有**终端 pane 都算，平铺和浮动、不管谁开的（手动、zcc）；插件 pane 和被 in-place 替换而隐藏的 pane 不算。都满了开新 tab `cc-N`。规则承自 zpi（已删） |
 | 有全屏 pane 的 tab | 当作已满、不往里塞：往 tab 里加 pane 会取消它的全屏 |
-| tab 里放哪 | 按 2 行 × 4 列的网格切（`grid_split`，满 8 个 = 2×4）：选面积最大的平铺 pane（并列取上、再取左），按格子数算，宽 ≥ 高的 2 倍就往右切，否则跨两行就往下切。顺序 1 → 左右 2 个 → 2×2 → 上排到 4 → 下排到 4；关掉一个后它的空间并给邻居，下一个就切这个邻居，网格复原。规则和 zpi 的 `gridSplit` 相同，改要一起改 |
+| tab 里放哪 | 按 2 行 × 4 列的网格切（`grid_split`，满 8 个 = 2×4）：选面积最大的平铺 pane（并列取上、再取左），按格子数算，宽 ≥ 高的 2 倍就往右切，否则跨两行就往下切。顺序 1 → 左右 2 个 → 2×2 → 上排到 4 → 下排到 4；关掉一个后它的空间并给邻居，下一个就切这个邻居，网格复原。规则承自 zpi 的 `gridSplit`（zpi 已删，git 历史） |
 | 焦点 | 不抢：定向切用 `run --no-focus --direction`，`new-tab --no-focus`、兜底的 `run --tab-id` 也都不动任何客户端的焦点 |
 | 用户在 agents view 里自己新建的会话 | 跳过（roster 里 `dispatch.source` 为 `spare`，用户正看着它） |
 | 被 `close` 关过 pane 的 | 跳过，直到手动 `open`（见下面「按需关 pane」） |

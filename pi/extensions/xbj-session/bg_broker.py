@@ -51,8 +51,9 @@ HOME = os.path.expanduser("~")
 
 # ---------------------------------------------------------------------------
 # Broker dir / registry / config — shared with the pibg CLI (imports this
-# module). Lifecycle semantics ported from pi/extensions/zpi/index.ts
-# (watchdogTick / wakeAgent / zpi_close), fields reworked for sockets:
+# module). Lifecycle semantics ported from zpi's index.ts (zpi deleted
+# 2026-12-18; see git history) — watchdogTick / wakeAgent / zpi_close —
+# fields reworked for sockets:
 # paneId/tabId are gone; socket path, parentSid, brokerPid, clients are new.
 # ---------------------------------------------------------------------------
 
