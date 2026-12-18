@@ -53,7 +53,8 @@
   本轮（agent_settled + get_state 无 pending）并带回回复文本，超时返回送达
   确认。`new` 加 `--print-sid`（机器模式：stdout 只出 sid，pi wrapper 用）。
   第 5 步：**`continue [--sid X] [msgs…]`**（wrapper 的 -c/--session-id 后
-  端）：解析目标 sid（无 `--sid` = 当前 cwd 最新会话，桶空 = 新开）→
+  端，12-18 原生化）：起真 pi 跑**原生**解析（findMostRecentSession /
+  findById+未找到告警新建 / 空桶新建）→ 扩展 handoff 交接 →
   `ensure_hosted`（见生命周期节）→ attach；**`adopt [sid] [--name N]`**：
   把前台 pi 会话收编进登记表（stopped；省略 sid = 当前 cwd 最新），
   唤醒走 pibg send / pi attach / pi -c（pi agents 只显示运行中，已停不进视图）；`attach`/`wake` 对已停或
@@ -62,8 +63,9 @@
   session-manager：cwd 转义桶名（`/\:`→`-`、点号下划线原样、两端
   `--`）、mtime 降序 + header 校验、header.id 精确匹配 + 全局文件名兜底。
   第 6 步：`continue`/`resume`/新命令 **`session [--] --session <path|id>`**
-  （`pi --session` 的托管版）的 `--` 之后一律是 pi 的原始 argv 片段
-  （`parse_pi_fragment`，规则逐条对着本机 dist/cli/args.js 抄）：转发型
+  （`pi --session` 的托管版；解析 12-18 起原生化——见已知边界节）的
+  `--` 之后一律是 pi 的原始 argv 片段（`parse_pi_fragment`，规则逐条对着
+  本机 dist/cli/args.js 抄，仅拆 flag/消息，不再复刻会话解析）：转发型
   flag（--model/-e/--thinking/--session-dir/未知长 flag（扩展 flag，
   如 --plan）…）→ entry.piArgs 由 broker 拼进 spawn 的 pi 的 argv；消息
   词 → attach 初始 prompt；选择器 flag 吃掉；`new` 加 **`--attach`**
@@ -85,17 +87,19 @@
   （stdin/stdout 均为 tty）= `pibg new --attach` 拉 broker 会话（名字默认
   cwd 目录名，`-n` 可覆盖）+ attach 接管终端；**交互续会话也托管**：
   `pi -c`/`--session-id X`（含 `--session-id=` 便利形式）→ `pibg continue`
-  （`-c` 解析当前 cwd 最新会话，规则与原生 findMostRecentSession 一致：
-  cwd 桶 mtime 最新的有效 header；桶空 = 新开）；`pi -r`/`--resume`
+  （12-18 原生化：起真 pi 跑**原生** findMostRecentSession / findById+
+  未找到告警新建 / 空桶新建，扩展 handoff 交接 → 托管 attach）；
+  `pi -r`/`--resume`
   （r-native，2026-12-18）→ `pibg resume`：起**真 pi**（`dist/cli.js -r`，
   片段 flag 原样透传——原生校验/报错/组合优先级）跑**原生**会话选择器
   （SessionSelectorComponent：搜索 / `re:` 正则 / "短语"精确 / Tab 切
   Current Folder ↔ All / 排序 / 改名 / 删除，与原生 pi -r 同一代码路径），
   扩展在客户端进程内于 IM.run 前交接（`client/handoff.mjs`，写
-  XBJ_SESSION_RESUME_OUT 后干净退出）→ pibg ensure_hosted → attach；
-  `pi --session <path|id>`（第 6 步收编）→ `pibg session`：路径 / 精确 /
-  前缀 id 解析（当前桶→全局），broker 用 `--session <path>` 开文件
-  （桶外路径也行）。**组合形状（第 6 步）不再透传**：选择器与转发型
+  XBJ_SESSION_HANDOFF_OUT 后干净退出）→ pibg ensure_hosted → attach；
+  `pi --session <path|id>` → `pibg session`（12-18 原生化）：起真 pi 跑
+  **原生** resolveSessionPath（路径 / 精确 / 前缀 id，当前桶→全局；跨项目
+  命中原生「fork 到当前目录？」确认），交接后 broker 用
+  `--session <path>`（已落盘）或 `--session-id <sid>`（unborn）开文件。**组合形状（第 6 步）不再透传**：选择器与转发型
   flag 混用（`pi -c --model x`）、带 flag 的裸起（`pi --model x`）都走
   托管——wrapper 只做标量分类（classify 子 shell：透传类 flag 有没有 +
   选择器是哪族，值吞噬规则同 args.js：已知值 flag 无条件吞下一 token，
@@ -112,9 +116,10 @@
 - `pi/xbj-session/pi-bgd` — 中央协调器（cron 保活，flock 单例）：
   `watch` 常驻轮询（周期 = config 的 checkIntervalMinutes，下限 30s）、
   `reconcile` 单轮、`status` 概况。核心全在 bg_broker.reconcile_registry。
-- `pi/extensions/xbj-session/client/handoff.mjs` — `pi -r` 原生化的交接
-  patch（r-native）：真 pi -r 客户端里 IM.run 前把原生选定会话的
-  {sid, sessionFile, cwd} 写进 XBJ_SESSION_RESUME_OUT 后干净退出（选择器
+- `pi/extensions/xbj-session/client/handoff.mjs` — 续会话族的交接
+  patch（r-native + 二期）：resume/continue/session 的真 pi 客户端里
+  IM.run 前把原生解析好的会话的
+  {sid, sessionFile, cwd} 写进 XBJ_SESSION_HANDOFF_OUT 后干净退出（解析
   已恢复终端、IM 未 init 无 TUI/信号处理器，退出点零残留）；托管交给
   pibg。resume-view.mjs（r-fix 的手搓选择器）已删除——2026-12-18 用户定
   「原生的功能就用原生，不要模仿」。
@@ -288,24 +293,28 @@ broker 重启 pi 用同一 argv、后续 `pi attach` / `pibg send` 唤醒沿用�
 
 ## 已知边界（后续步骤处理）
 
-- **`pi -r/--resume`（r-native 已实现，2026-12-18）**：r-fix 时代的手搓
-  选择器（resume-view.mjs，含托管三态标注）已删——用户定「原生的功能就
-  用原生」。现在 `pibg resume` 起真 pi -r：原生选择器（搜索 / All 范围 /
-  改名 / 删除全在，且跨项目会话按原目录收编托管），选完扩展 handoff 交接
-  → ensure_hosted → attach。**代价：托管三态标注（● 运行中 / ○ 已停 /
-  · 不在册）不再显示**——原生选择器没有这列，往原生组件里塞列 = 又一次
-  模仿；活会话状态看 `pi agents`，在册全量看 `pibg list`。--no-extensions
-  拒进（交接依赖扩展加载，否则会静默前台裸跑；纯净原生跑用
-  XBJ_SESSION=0 pi -r）；非 tty die（原生 -r 同样需要终端）；组合形状
-  （`pi -r --model x`）同 continue 一样托管（flag 经 entry.piArgs 转发，
-  客户端侧原生校验一遍、host 侧生效）；`-n/--name` 由客户端原生落盘
-  （appendSessionInfo），不进 piArgs 防二次追加。
-- **`pi --session <id|path>`（第 6 步已收编，残留偏离见下）**：路径 /
-  精确 / 前缀 id 解析复刻原生 resolveSessionPath 的本地子集；**跨项目
-  （global）命中的口径与原生不同**——原生会交互确认「fork 到当前目录」，
-  托管版直接在原目录续（収编语义，同 --session-id 跨目录处理），打一行
-  stderr 提示；原生 global 匹配顺序未逐字复刻（listAll 排序），取全部
-  桶按 mtime 降序、精确优先于前缀。
+- **续会话族原生化（r-native + 二期，2026-12-18 用户定「原生的功能就
+  用原生」，丐版复刻全删）**：`pi -r`（r-fix 时代的手搓选择器
+  resume-view.mjs 已删）、`pi -c`/`--session-id`、`pi --session` 三族现在
+  统一 = 起**真 pi** 跑原生解析（选择器 / findMostRecentSession /
+  findById+告警新建 / resolveSessionPath+跨项目 fork 确认），扩展
+  handoff 交接（`client/handoff.mjs`，XBJ_SESSION_HANDOFF_OUT）→
+  ensure_hosted → attach。**代价：-r 选择器的托管三态标注（● 运行中 /
+  ○ 已停 / · 不在册）不再显示**——原生选择器没有这列，往里塞列 = 又一次
+  模仿；活会话看 `pi agents`，在册全量看 `pibg list`。**原生偏离清零**：
+  12-18 前的「--session 跨项目直接原目录续（不 fork）」「--session-id
+  指到别目录收编既有会话」两处有意偏离已删，回到原生口径（fork 确认 /
+  当前目录以该 id 新建）。unborn 会话（空桶 -c / 未找到 --session-id /
+  显式不存在的路径）：原生 _persist 首轮对话前不落盘，交接只报内存态——
+  pibg 不传幻影 sessionPath（broker 走 --session-id，host 原生「未找到
+  则以该 id 新建」接生，条目/宿主同 sid），`-n` 注入 host piArgs 接生时
+  命名（已落盘会话的 -n 客户端已原生写入，piArgs 已剥防二次追加）；
+  显式不存在的路径会落到桶内默认位置（非该字面路径）——原生前台会在
+  字面路径接生，托管版取可发现性。--no-extensions 拒进（交接依赖扩展
+  加载，否则静默前台裸跑；纯净原生跑用 XBJ_SESSION=0 pi）；非 tty die
+  （原生交互解析同样需要终端；非交互用 pibg wake / send）；组合形状
+  （`pi -c --model x`）同托管（flag 经 entry.piArgs 转发，客户端侧原生
+  校验一遍、host 侧生效）。
 - **透传类 flag 的逐项口径（第 6 步定，都有出处）**：
   `--no-session`＝临时会话——原生在 createSessionManager 的 inMemory
   分支会**静默丢掉 -c/-r**（续会话语义自相矛盾），托管它得先造「无持久

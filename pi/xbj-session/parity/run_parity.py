@@ -1138,10 +1138,261 @@ def run_arm_d(agent, broker, wd, logs, res: Results, only=None):
 
 
 # ---------------------------------------------------------------------------
+# arm-E：续会话族原生化（pibg continue / session → 真 pi 原生解析 → handoff）
+# ---------------------------------------------------------------------------
+
+def _bucket_sessions(agent: str, cwd: str):
+    """某 cwd 的会话文件 [(path, header)]，按 mtime 降序（原生 list 同序）。"""
+    items = []
+    for fp, h in _scan_session_files(agent).items():
+        if h.get("cwd") and os.path.realpath(h["cwd"]) == os.path.realpath(cwd):
+            try:
+                items.append((os.stat(fp).st_mtime, fp, h))
+            except OSError:
+                pass
+    return [(fp, h) for _mt, fp, h in sorted(items, reverse=True)]
+
+
+def run_arm_e(agent, broker, wd, logs, res: Results, only=None):
+    """续会话族原生化验收（2026-12-18 二期）：pibg continue / session 起真
+    pi——findMostRecentSession / findById+告警新建 / resolveSessionPath+
+    跨项目 fork 确认全是原生；扩展 handoff 交接 → ensure_hosted → attach。
+
+    e1 continue 裸用 = cwd 最新（原生 findMostRecentSession）→ 托管 attach
+    e2 continue --sid X + --model → 精确 id + piArgs 落 entry
+    e3 空桶 continue → 原生新建会话 → 收编托管
+    e4 continue --sid 全新 id → 原生黄字告警 + 以该 id 新建 → 托管
+    e5 session --session <前缀 id> → 原生前缀解析（当前桶）
+    e6 session --session <跨项目 id> → 原生「fork 到当前目录？」y → fork 托管
+       （原文件零改动、不入册；12-18 前的「直接原目录续」偏离已删）
+    e7 非 tty：continue / session die 指路
+    e8 continue -- -c -n 名 → 客户端原生 appendSessionInfo 落盘
+    """
+    env = base_env(agent, broker)
+    env["XBJ_SESSION_NODE"] = NODE
+    env["XBJ_SESSION_PI_BIN"] = FX_HOST_BIN
+    env["XBJ_SESSION_PI_CLI"] = os.path.join(HERE, "fixtures", "pi-cli-fx.mjs")
+    wd2 = os.path.join(os.path.dirname(wd), "wd2")
+    wd3 = os.path.join(os.path.dirname(wd), "wd3")
+
+    def want(case):
+        return only is None or case in only
+
+    # e0 造料：parity-e2（先）、parity-e1（后，= wd 最新）；都停掉（picker/
+    # continue 要的是会话文件，不是活宿主）
+    print("\n[arm-E 续会话族] pibg new parity-e2 / parity-e1（cwd=%s）" % wd)
+    for nm, mark in (("parity-e2", "E2MARK"), ("parity-e1", "E1MARK")):
+        r = run([PIBG, "new", "--brief", "--name", nm, "--cwd", wd, "--", mark],
+                env=env, cwd=wd, check=False)
+        if r.returncode != 0:
+            res.check("e0-setup", False, f"pibg new {nm} 失败: {r.stderr.strip()[:160]}")
+            return
+        run([PIBG, "stop", nm], env=env, cwd=wd, check=False, timeout=30)
+    reg = json.load(open(os.path.join(broker, "registry.json")))
+    sid1 = next(x["sessionId"] for x in reg if x.get("name") == "parity-e1")
+    sid2 = next(x["sessionId"] for x in reg if x.get("name") == "parity-e2")
+    res.check("e0-setup", True)
+
+    # e1 裸 continue = 原生 findMostRecentSession（wd 最新 = parity-e1）
+    if want("e1-continue-latest"):
+        latest = _bucket_sessions(agent, wd)[0][1].get("id")
+        s = PtySession([PIBG, "continue"], cwd=wd, env=env, name="armE-e1",
+                       log_path=os.path.join(logs, "armE-e1.ansi"))
+        try:
+            ok_attach = s.wait_for("← agents", timeout=90)
+            ok_hist = s.wait_for("E1MARK", timeout=60) if ok_attach else False
+            reg = json.load(open(os.path.join(broker, "registry.json")))
+            e = next((x for x in reg if x.get("sessionId") == latest), None)
+            ok_latest = bool(e) and not e.get("stoppedAt") and latest == sid1
+            res.check("e1-continue-latest", ok_attach and ok_hist and ok_latest,
+                      f"attach={ok_attach} 历史={ok_hist} 最新会话被托管={ok_latest}")
+        finally:
+            s.close()
+        run([PIBG, "stop", sid1], env=env, cwd=wd, check=False, timeout=30)
+
+    # e2 --sid 精确 + --model 经 piArgs 落 entry（host spawn 生效）
+    if want("e2-continue-sid-model"):
+        s = PtySession([PIBG, "continue", "--sid", sid2, "--", "--model", "fake/parity-model"],
+                       cwd=wd, env=env, name="armE-e2",
+                       log_path=os.path.join(logs, "armE-e2.ansi"))
+        try:
+            ok_attach = s.wait_for("← agents", timeout=90)
+            ok_hist = s.wait_for("E2MARK", timeout=60) if ok_attach else False
+            reg = json.load(open(os.path.join(broker, "registry.json")))
+            e = next((x for x in reg if x.get("sessionId") == sid2), None)
+            ok_args = bool(e) and e.get("piArgs") == ["--model", "fake/parity-model"]
+            res.check("e2-continue-sid-model", ok_attach and ok_hist and ok_args,
+                      f"attach={ok_attach} 历史={ok_hist} piArgs落entry={ok_args}")
+        finally:
+            s.close()
+        run([PIBG, "stop", sid2], env=env, cwd=wd, check=False, timeout=30)
+
+    # e3 空桶 continue → 原生新建（内存态）→ 收编托管 → 首轮后文件以条目 sid
+    #    落盘（unborn 通路：broker 走 --session-id，host 原生「未找到则以该 id
+    #    新建」——曾踩坑：幻影路径让 host newSession 出随机新 id，条目/宿主分叉）
+    if want("e3-continue-new"):
+        os.makedirs(wd3, exist_ok=True)
+        s = PtySession([PIBG, "continue"], cwd=wd3, env=env, name="armE-e3",
+                       log_path=os.path.join(logs, "armE-e3.ansi"))
+        try:
+            ok_attach = s.wait_for("← agents", timeout=90)
+            ok_round = False
+            ok_file = False
+            if ok_attach:
+                m3 = s.mark()
+                s.type_text("E3MARK")
+                ok_round = s.wait_for("收到", timeout=60, since=m3)
+            if ok_round:
+                time.sleep(1.5)  # host 落盘 flush
+                reg = json.load(open(os.path.join(broker, "registry.json")))
+                new_e = [
+                    x for x in reg
+                    if x.get("cwd") and os.path.realpath(x["cwd"]) == os.path.realpath(wd3)
+                    and not x.get("stoppedAt") and not x.get("closedAt")
+                ]
+                if len(new_e) == 1:
+                    sid3 = new_e[0]["sessionId"]
+                    ok_file = any(
+                        h.get("id") == sid3 for _fp, h in _bucket_sessions(agent, wd3)
+                    )
+            res.check("e3-continue-new", ok_attach and ok_round and ok_file,
+                      f"attach={ok_attach} 首轮={ok_round} 文件以条目sid落盘={ok_file}")
+        finally:
+            s.close()
+        for x in [x for x in json.load(open(os.path.join(broker, "registry.json")))
+                  if x.get("cwd") and os.path.realpath(x["cwd"]) == os.path.realpath(wd3)]:
+            run([PIBG, "stop", x["sessionId"]], env=env, cwd=wd3, check=False, timeout=30)
+
+    # e4 --sid 全新 id → 原生告警 + 以该 id 新建 → 托管；首轮后文件以该 id
+    #    落盘（host 侧同样是原生「未找到则以该 id 新建」——e3 同款 unborn 通路）
+    if want("e4-session-id-new"):
+        e4sid = "e4-brand-new-sid"
+        s = PtySession([PIBG, "continue", "--sid", e4sid], cwd=wd3, env=env, name="armE-e4",
+                       log_path=os.path.join(logs, "armE-e4.ansi"))
+        try:
+            ok_warn = s.wait_for("creating a new session with that id", timeout=60)
+            ok_attach = s.wait_for("← agents", timeout=90) if ok_warn else False
+            ok_round = False
+            ok_file = False
+            if ok_attach:
+                m4 = s.mark()
+                s.type_text("E4MARK")
+                ok_round = s.wait_for("收到", timeout=60, since=m4)
+            if ok_round:
+                time.sleep(1.5)
+                ok_file = any(
+                    h.get("id") == e4sid for _fp, h in _bucket_sessions(agent, wd3)
+                )
+            res.check("e4-session-id-new", ok_warn and ok_attach and ok_round and ok_file,
+                      f"原生告警={ok_warn} attach={ok_attach} 首轮={ok_round} 文件以该id落盘={ok_file}")
+        finally:
+            s.close()
+        run([PIBG, "stop", e4sid], env=env, cwd=wd3, check=False, timeout=30)
+
+    # e5 --session <前缀 id>（当前桶原生前缀解析；e2 的 e1 都已停——唯一命中）
+    if want("e5-session-prefix"):
+        s = PtySession([PIBG, "session", "--", "--session", sid1[:12]], cwd=wd, env=env,
+                       name="armE-e5", log_path=os.path.join(logs, "armE-e5.ansi"))
+        try:
+            ok_attach = s.wait_for("← agents", timeout=90)
+            ok_hist = s.wait_for("E1MARK", timeout=60) if ok_attach else False
+            res.check("e5-session-prefix", ok_attach and ok_hist,
+                      f"attach={ok_attach} 历史={ok_hist}")
+        finally:
+            s.close()
+        run([PIBG, "stop", sid1], env=env, cwd=wd, check=False, timeout=30)
+
+    # e6 --session <跨项目 id> → 原生 fork 确认（y）→ fork 托管在当前目录
+    if want("e6-session-global-fork"):
+        os.makedirs(wd2, exist_ok=True)
+        sids_before = {h.get("id") for h in _scan_session_files(agent).values()}
+        n = PtySession([NODE, PI_CLI, "-n", "crossproj-e6"], cwd=wd2, env=env,
+                       name="armE-e6-native", log_path=os.path.join(logs, "armE-e6-native.ansi"))
+        sid6 = None
+        try:
+            if not n.wait_for("alt+enter to queue", timeout=60):
+                res.check("e6-session-global-fork", False, "wd2 原生 pi 未就绪")
+                return
+            n.type_text("E6MARK")
+            if not n.wait_for("收到", timeout=60):
+                res.check("e6-session-global-fork", False, "wd2 原生会话首轮未完成")
+                return
+            n.keys(b"\x03"); time.sleep(0.25); n.keys(b"\x03")
+            if not n.exited(timeout=8):
+                n.keys(b"\x03"); time.sleep(0.25); n.keys(b"\x03")
+                n.exited(timeout=8)
+        finally:
+            n.close()
+        for fp, h in _scan_session_files(agent).items():
+            if h.get("id") and h.get("id") not in sids_before and h.get("cwd") == wd2:
+                sid6 = h["id"]
+                f6 = fp
+        if sid6 is None:
+            res.check("e6-session-global-fork", False, "wd2 会话文件未找到")
+            return
+        hash_before = _file_hashes([f6])[f6]
+        s = PtySession([PIBG, "session", "--", "--session", sid6], cwd=wd, env=env,
+                       name="armE-e6", log_path=os.path.join(logs, "armE-e6.ansi"))
+        try:
+            ok_found = s.wait_for("Session found in different project", timeout=60)
+            ok_prompt = s.wait_for("Fork this session", timeout=10) if ok_found else False
+            if ok_prompt:
+                s.type_text("y\r")  # promptConfirm [y/N]
+            ok_attach = s.wait_for("← agents", timeout=90) if ok_prompt else False
+            ok_hist = s.wait_for("E6MARK", timeout=60) if ok_attach else False
+            reg = json.load(open(os.path.join(broker, "registry.json")))
+            forks = [
+                x for x in reg
+                if x.get("cwd") and os.path.realpath(x["cwd"]) == os.path.realpath(wd)
+                and x.get("sessionId") != sid1 and x.get("sessionId") != sid2
+                and not x.get("stoppedAt") and not x.get("closedAt")
+            ]
+            ok_fork = ok_hist and len(forks) == 1 and not any(
+                x.get("sessionId") == sid6 for x in reg)
+            ok_untouched = _file_hashes([f6])[f6] == hash_before
+            if ok_fork:
+                run([PIBG, "stop", forks[0]["sessionId"]], env=env, cwd=wd, check=False, timeout=30)
+            res.check("e6-session-global-fork",
+                      ok_found and ok_prompt and ok_attach and ok_hist and ok_fork and ok_untouched,
+                      f"跨项目提示={ok_found} fork确认={ok_prompt} attach={ok_attach} "
+                      f"历史={ok_hist} fork入册={ok_fork} 原文件零改动={ok_untouched}")
+        finally:
+            s.close()
+
+    # e7 非 tty：continue / session die 指路
+    if want("e7-non-tty"):
+        r1 = run([PIBG, "continue"], env=env, cwd=wd, check=False)
+        r2 = run([PIBG, "session", "--", "--session", sid1[:12]], env=env, cwd=wd, check=False)
+        ok = all(r.returncode != 0 and "tty" in (r.stderr + r.stdout) for r in (r1, r2))
+        res.check("e7-non-tty", ok, f"continue rc={r1.returncode} session rc={r2.returncode}")
+
+    # e8 continue -- -c -n 名：客户端原生 appendSessionInfo 落盘（piArgs 不带 -n）
+    if want("e8-continue-name"):
+        # wd3 桶此刻最新 = e4 的会话（已停）——continue 会开它并落名
+        s = PtySession([PIBG, "continue", "--", "-c", "-n", "e8name"], cwd=wd3, env=env,
+                       name="armE-e8", log_path=os.path.join(logs, "armE-e8.ansi"))
+        try:
+            ok_attach = s.wait_for("← agents", timeout=90)
+            named = False
+            if ok_attach:
+                for fp, h in _bucket_sessions(agent, wd3):
+                    if "e8name" in open(fp, encoding="utf-8").read():
+                        named = True
+                        break
+            res.check("e8-continue-name", ok_attach and named,
+                      f"attach={ok_attach} 原生-n落盘={named}")
+        finally:
+            s.close()
+        for x in [x for x in json.load(open(os.path.join(broker, "registry.json")))
+                  if x.get("cwd") and os.path.realpath(x["cwd"]) == os.path.realpath(wd3)]:
+            run([PIBG, "stop", x["sessionId"]], env=env, cwd=wd3, check=False, timeout=30)
+
+
+# ---------------------------------------------------------------------------
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--arms", default="A,B,C,D", help="A / B / C / D / 任意逗号组合")
+    ap.add_argument("--arms", default="A,B,C,D,E", help="A / B / C / D / E / 任意逗号组合")
     ap.add_argument("--cases", default=None, help="逗号分隔的 case 名（默认全量）")
     ap.add_argument("--work", default="/tmp/xbjs-parity")
     ap.add_argument("--keep", action="store_true", help="保留既有 work 目录")
@@ -1180,6 +1431,8 @@ def main():
             run_arm_c(agent, broker, wd, logs, res, only)
         if "D" in arms:
             run_arm_d(agent, broker, wd, logs, res, only)
+        if "E" in arms:
+            run_arm_e(agent, broker, wd, logs, res, only)
 
         report = os.path.join(logs, "parity-report.md")
         n_fail = res.report(report)

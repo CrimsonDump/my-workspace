@@ -87,9 +87,9 @@
      一节；`--session` 透传（可跨项目 + fork 交互提示，v1 不托管）；非 tty /
      逃生口 / 子命令 / 托管内直通不变；real_pi 注入 `XBJ_SESSION_FG=1`
      供前台占用检测
-   - pibg：`continue [--sid X] [msgs…]`（sid 解析精确复刻原生
-     findMostRecentSession：cwd 转义桶名（`/\:`→`-`、点号下划线原样）、
-     mtime 降序 + header 校验；桶空 = 新开）；`adopt [sid] [--name N]`
+   - pibg：`continue [--sid X] [msgs…]`（sid 解析曾精确复刻原生
+     findMostRecentSession——12-18 二期起删，见「续会话族全原生化」节）；
+     `adopt [sid] [--name N]`
      （登记 stopped entry，cwd 取会话 header、name 取 session_info 或目录
      名；省略 sid = 最新）；`ensure_hosted(sid)` 三态统一入口（在册活着
      直接用 / 在册停或 socket 失联 → 唤醒 / 不在册 → adopt 后唤醒）+
@@ -99,8 +99,8 @@
      ensure_hosted（attach 对不在册但有会话文件的 sid 收编）
    - **绝不双开**：三态判定 + hosting.lock（并发入口串行化）+ broker
      double-spawn guard 三层；前台占用（经 wrapper 的前台 pi）直接拒绝
-   - 有意偏离原生一处：`--session-id X` 指到其他目录的既有会话时收编该
-     会话（原生在当前 cwd 新建同 id 会话，会产生两份）
+   - 曾有意偏离原生一处：`--session-id X` 指到其他目录的既有会话时收编该
+     会话——12-18 二期已删（回原生口径：当前 cwd 以该 id 新建，见下节）
 
 ## 归档：zellij 托管阶段学到的事实（该路线已否决，防重蹈）
 
@@ -137,7 +137,8 @@ r-native（12-18，用户在 my-workspace 会话定调）：**「我不要你模
   （SessionSelectorComponent：搜索 / `re:` 正则 / "短语"精确 / Tab 切
   Current Folder ↔ All / 排序 / 改名 / 删除，与原生 pi -r 同一代码路径）
 - 扩展进程内交接 `pi/extensions/xbj-session/client/handoff.mjs`
-  （XBJ_SESSION_RESUME_OUT）：选择器在 main.js createSessionManager（:610）
+  （一期名 XBJ_SESSION_RESUME_OUT，二期扩族时改名 XBJ_SESSION_HANDOFF_OUT）：
+  选择器在 main.js createSessionManager（:610）
   跑完，扩展工厂在 IM 构造前装 patch；IM.run() 开头（init 之前——无 TUI、
   无信号处理器、终端已被选择器恢复）把原生选定会话的 {sid, sessionFile,
   cwd} 写进交接文件后 exit(0)。交接是**选择器无关**的：-r 选中的、--session
@@ -158,6 +159,47 @@ r-native（12-18，用户在 my-workspace 会话定调）：**「我不要你模
   d5 非 tty die；全量四臂 63/63，真 `pi -r`（wrapper 路由）E2E 隔离环境
   验证通过
 
+## 二期：续会话族全原生化（2026-12-18 晚，同会话）
+
+用户：「做，不要自己做丐版，做完之后再查一遍，然后删干净黑历史」——
+`pi -c` / `pi --session-id X` / `pi --session <path|id>` 同样不再用 python
+复刻原生解析，与 `-r` 共用同一 handoff 机制（env 改名
+XBJ_SESSION_HANDOFF_OUT，pibg 抽公共件 `_native_handoff` / `_finish_handoff`，
+三命令成薄壳）：
+
+- `pibg continue`：起真 pi——findMostRecentSession（-c）/ findById+
+  未找到黄字告警新建（--session-id）/ 空桶新建，全原生；`--sid` 是 pibg
+  便利参数（映射 --session-id 注入，顺手吃掉冗余 -c/-r 防原生冲突报错）
+- `pibg session`：起真 pi——resolveSessionPath（路径/精确/前缀 id）；
+  跨项目命中原生「Fork this session into current directory?」确认
+  （promptConfirm readline [y/N]：y = fork 到当前目录后托管新会话，
+  n = 原生 Aborted 退 0）。**两处旧偏离删除**：--session 跨项目
+  「直接原目录续」、--session-id 跨目录「收编既有会话」——都回到原生
+  口径
+- **unborn 会话**（实测踩坑后补的机制）：原生 SessionManager._persist 在
+  `_hasConversation()` 为真（首轮对话）前**不写文件**——空桶 -c / 未找到
+  --session-id 的会话在客户端里只有内存态，交接报的是幻影路径。若把
+  幻影路径当 sessionPath 给 broker，host `--session <幻影>` 会在该路径
+  newSession 出**随机新 sid**，登记条目与宿主实际会话分叉（arm-E e3/e4
+  实测：bucket 空、条目 closed 后成僵尸）。修法：pibg 对不存在的
+  sessionFile 不传 sessionPath——broker 走 `--session-id <sid>`，host 用
+  原生「未找到则以该 id 新建」接生，条目/宿主同 sid，首轮对话后文件以
+  该 sid 落盘；`-n` 同理注入 host piArgs（客户端内存态的名字落不了盘；
+  已落盘会话的 -n 客户端已原生 appendSessionInfo 且 piArgs 已剥，不二次
+  追加）。显式不存在的路径（`pi --session /x/y.jsonl`）会落到桶内默认
+  位置而非字面路径——原生前台会在字面路径接生，托管版取可发现性
+  （README 已知边界有记）
+- 删除：`resolve_session_target`（python 复刻 resolveSessionPath）整体
+  删除；`find_latest_session_file` 保留但只剩 `pibg adopt`（pibg 自有
+  工具，非 pi 流程复刻）一个调用方；pibg 对选择器冲突/空 `--session-id=`
+  的自查报错删除（原生报真错）
+- 测试：parity 新增 arm-E 九 case：e1 裸 continue=原生最新、e2 --sid+
+  --model（piArgs 落 entry）、e3 空桶新建（unborn：首轮后文件以条目 sid
+  落盘——防分叉回归）、e4 --session-id 全新 id（原生告警+以该 id 接生）、
+  e5 --session 前缀解析、e6 跨项目 fork 确认（y → fork 托管在当前目录，
+  原文件零改动不入册）、e7 非 tty、e8 -n 原生落盘；真环境 `pi -c` /
+  `pi --session` 抽查
+
 ## 第 6 步：组合形状也走托管（2026-12-17 晚，本会话）
 
 用户口径：所有交互 pi 会话默认后台可 attach。第 5 步后残余的前台会话洞
@@ -177,12 +219,10 @@ r-native（12-18，用户在 my-workspace 会话定调）：**「我不要你模
   透传让原生报。逐项口径与出处见 extensions/xbj-session/README.md
   「组合形状与 flag 转发」节。
 - **`--session <path|id>` 收编**（r-fix 报过的透传残余）：新命令
-  `pibg session [--] --session <p|i>`，resolveSessionTarget 复刻原生
-  resolveSessionPath 本地子集（路径样→绝对路径；精确 id→前缀 id；当前
-  桶→全局），broker 用 `--session <path>` 开文件（entry.sessionPath，
-  桶外路径 / 跨项目都能开）；跨项目命中**有意偏离**原生：不问「fork 到
-  当前目录」，直接原目录续（収编语义，同第 5 步 --session-id 跨目录），
-  打 stderr 提示。
+  `pibg session [--] --session <p|i>`，resolveSessionTarget 曾复刻原生
+  resolveSessionPath 本地子集 + 跨项目**有意偏离**（不问「fork 到当前
+  目录」，直接原目录续）——12-18 二期起 python 复刻整体删除，回原生
+  resolveSessionPath + fork 确认（见下节）。
 - **wrapper 重构**：classify 子 shell 只产标量（透传类有无 + 选择器字母
   串；值吞噬规则同 args.js——已知值 flag 无条件吞下一 token，`pi --model
   -c` 里 -c 是值不是选择器；未知长 flag 仅当下一 token 不以 -/@ 开头才

@@ -169,13 +169,15 @@ export default async function (pi: ExtensionAPI) {
 		return;
 	}
 
-	// `pi -r` 原生化（2026-12-18，用户定：原生的功能就用原生）：XBJ_SESSION_
-	// RESUME_OUT 存在 = 本进程是 pibg resume 起的真 pi -r 客户端。原生选择器
-	// 在 createSessionManager 里跑（本工厂之前的阶段），工厂在 IM 构造前装
-	// 交接 patch：IM.run 拿到原生选定的会话后把 {sid, sessionFile, cwd} 写
-	// 进交接文件干净退出，托管交给 pibg（ensure_hosted → attach）。不注册
-	// 四工具（本进程不跑会话，双载无意义）。
-	if (process.env.XBJ_SESSION_RESUME_OUT) {
+	// pi 续会话族原生化（2026-12-18，用户定：原生的功能就用原生）：
+	// XBJ_SESSION_HANDOFF_OUT 存在 = 本进程是 pibg resume / continue /
+	// session 起的真 pi 客户端（-r 选择器 / -c findMostRecentSession /
+	// --session-id findById / --session resolveSessionPath+fork 确认，全在
+	// createSessionManager 里原生跑完——本工厂之前的阶段）。工厂在 IM 构造
+	// 前装交接 patch：IM.run 拿到原生解析好的会话后把 {sid, sessionFile,
+	// cwd} 写进交接文件干净退出，托管交给 pibg（ensure_hosted → attach）。
+	// 不注册四工具（本进程不跑会话，双载无意义）。
+	if (process.env.XBJ_SESSION_HANDOFF_OUT) {
 		const mod = (await import("./client/handoff.mjs")) as {
 			installResumeHandoff: () => Promise<void>;
 		};

@@ -35,11 +35,13 @@
 # flag 拆分/值吞噬规则由 pibg 的 parse_pi_fragment 按同一张 args.js 表
 # 复刻（wrapper 只做「有没有透传类 flag + 哪类选择器」的标量分类）：
 #   - 纯/组合 -c/--continue、--session-id X（含 = 形式的便利写法）
-#     → pibg continue（cwd 最新会话；桶空 = 新开）
+#     → pibg continue（起真 pi 跑**原生**解析：findMostRecentSession /
+#     findById+未找到告警新建 / 空桶新建，扩展 handoff 交接 → 托管 attach）
 #   - 纯/组合 -r/--resume → pibg resume（起真 pi -r 跑**原生**会话选择器，
 #     扩展在 IM.run 前交接选定会话 → 托管 attach）
-#   - 纯/组合 --session <path|id> → pibg session（路径/精确/前缀解析；
-#     跨项目命中直接原目录续，不 fork——有意偏离）
+#   - 纯/组合 --session <path|id> → pibg session（起真 pi 跑**原生**
+#     resolveSessionPath：路径/精确/前缀 id；跨项目命中原生确认
+#     「fork 到当前目录？」——12-18 前的「直接原目录续」偏离已删）
 #   - 裸 pi（含 --model/-e/--thinking/--verbose/未知长 flag（扩展 flag，
 #     如 --plan）等转发型 flag 与消息词）→ pibg new --attach
 #   组合形状里与选择器同现的转发型 flag（--model/-e/--session-dir/…）由
