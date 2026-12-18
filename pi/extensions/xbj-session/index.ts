@@ -93,9 +93,20 @@ function messageText(content: unknown): string {
 	return "";
 }
 
+const AUTONAME_LOG = path.join(os.homedir(), ".pi", "agent", "xbj-session", "logs", "autoname.log");
+function autonameLog(sid: string, msg: string): void {
+	try {
+		fs.mkdirSync(path.dirname(AUTONAME_LOG), { recursive: true });
+		fs.appendFileSync(AUTONAME_LOG, `[${new Date().toISOString()}] ${sid} ${msg}\n`);
+	} catch {
+		/* 日志失败不影响会话 */
+	}
+}
+
 /** 模型侧调：首条用户消息（+助手首轮回应节选）换一个 ≤12 字短名；不进主对话。 */
 async function summarizeTitle(
 	ctx: { model?: unknown; modelRegistry: unknown },
+	sessionId: string | undefined,
 	firstUser: string,
 	firstReply: string,
 ): Promise<string> {
@@ -104,7 +115,7 @@ async function summarizeTitle(
 	// complete 走 pi 自己的模型层（带重试/鉴权）；reasoningEffort 压低思考档
 	// （MaaS 不发 effort 会按 max 想——起个名不值得想 4000 token）
 	const registry = ctx.modelRegistry as {
-		complete: (m: unknown, c: unknown, o?: unknown) => Promise<{ content?: unknown }>;
+		complete: (m: unknown, c: unknown, o?: unknown) => Promise<{ content?: unknown; stopReason?: string; errorMessage?: string }>;
 	};
 	const out = await registry.complete(
 		model,
@@ -119,8 +130,11 @@ async function summarizeTitle(
 				},
 			],
 		},
-		{ signal: AbortSignal.timeout(60_000), reasoningEffort: "low" },
+		{ signal: AbortSignal.timeout(60_000), reasoningEffort: "low", sessionId },
 	);
+	if (out.stopReason === "error" || out.stopReason === "aborted") {
+		throw new Error(`模型侧调未成功（stopReason=${out.stopReason}${out.errorMessage ? `: ${out.errorMessage}` : ""}）`);
+	}
 	return messageText(out.content);
 }
 
@@ -138,18 +152,32 @@ function sanitizeTitle(raw: string): string {
 
 async function autoname(
 	pi: ExtensionAPI,
-	ctx: { model?: unknown; modelRegistry: unknown; sessionManager: { buildSessionProjection: () => { messages: { role: string; content: unknown }[] } }; ui?: { notify: (m: string, l?: string) => void } },
+	ctx: { model?: unknown; modelRegistry: unknown; sessionManager: { buildSessionProjection: () => { messages: { role: string; content: unknown }[] }; getSessionId: () => string | undefined }; ui?: { notify: (m: string, l?: string) => void } },
 	sid: string,
-): Promise<void> {
+): Promise<boolean> {
 	const msgs = ctx.sessionManager.buildSessionProjection().messages;
 	const firstUser = msgs.find((m) => m.role === "user");
 	const userText = firstUser ? messageText(firstUser.content).trim() : "";
-	if (!userText) return; // 还没说过话（不该发生：settle 前必有 prompt）
+	if (!userText) {
+		autonameLog(sid, "skip: 还没有用户消息");
+		return false;
+	}
+	const model = ctx.model as { provider?: string; id?: string } | undefined;
+	if (!model) {
+		autonameLog(sid, "skip: ctx.model 为空");
+		return false;
+	}
 	const firstReply = messageText((msgs.find((m) => m.role === "assistant") ?? {}).content);
-	const name = sanitizeTitle(await summarizeTitle(ctx, userText, firstReply));
-	if (!name) return;
-	await runPibg(pi, ["rename", "--auto", sid, name], 30_000);
+	autonameLog(sid, `start: model=${model.provider}/${model.id} user=${JSON.stringify(userText.slice(0, 60))}`);
+	const name = sanitizeTitle(await summarizeTitle(ctx, ctx.sessionManager.getSessionId(), userText, firstReply));
+	if (!name) {
+		autonameLog(sid, "skip: 模型返回空名字");
+		return false;
+	}
+	const r = await runPibg(pi, ["rename", "--auto", sid, name], 30_000);
+	autonameLog(sid, `done: name=${JSON.stringify(name)} pibg=${JSON.stringify(r.stdout || r.stderr)}`);
 	ctx.ui?.notify?.(`会话已自动命名：「${name}」`, "info");
+	return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -206,13 +234,19 @@ export default async function (pi: ExtensionAPI) {
 	// 试）；fire-and-forget，不阻塞 settled 事件（send --wait 等它回家）。
 	const hostedSid = process.env.XBJ_SESSION_SESSION_ID;
 	if (hostedSid) {
-		let autonameTried = false;
+		let attempts = 0;
+		let done = false;
 		pi.on("agent_settled", (event, ctx) => {
-			if (autonameTried || event.aborted) return;
-			autonameTried = true;
-			void autoname(pi, ctx, hostedSid).catch(() => {
-				/* 起名失败不影响会话：占位名还在，下次唤醒再试 */
-			});
+			if (done || attempts >= 3 || event.aborted) return;
+			attempts += 1;
+			void autoname(pi, ctx, hostedSid)
+				.then((ok) => {
+					if (ok) done = true;
+				})
+				.catch((err) => {
+					/* 起名失败不影响会话：占位名还在，下一轮 settle / 下次唤醒再试 */
+					autonameLog(hostedSid, `failed: ${err instanceof Error ? err.stack ?? err.message : String(err)}`);
+				});
 		});
 	}
 

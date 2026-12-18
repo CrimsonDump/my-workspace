@@ -36,7 +36,8 @@ Usage:
                                           # 重命名登记表条目（agents-view 的
                                           #   Ctrl+R 走这里；活的会话顺带
                                           #   set_session_name 同步 pi 显示名，
-                                          #   已停的唤醒时经 -n 自动对齐）。
+                                          #   已停的写入会话文件 session_info，
+                                          #   pi -r 同步显示新名）。
                                           #   --auto（会话内自动命名用）：
                                           #   只改 nameSource=auto 的条目
                                           #   （占位名），用户起过名的绝不碰
@@ -452,20 +453,79 @@ def read_session_header(path: str) -> dict[str, Any] | None:
 
 
 def read_session_name(path: str) -> str | None:
-    """会话名：-n/--name 在启动时写的 session_info 条目（文件头部）。"""
+    """会话名：取全文件最后一个 session_info（与原生 getSessionName 一致：
+    -n 启动时写在头部，之后的改名追加在文件尾部；空名 = 显式清除）。"""
     name: str | None = None
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
-            for line in itertools.islice(f, 16):
+            for line in f:
+                if "session_info" not in line:
+                    continue
                 try:
                     obj = json.loads(line)
                 except ValueError:
                     continue
-                if isinstance(obj, dict) and obj.get("type") == "session_info" and obj.get("name"):
-                    name = str(obj["name"])  # 头部最后一个为准（越写越新）
+                if isinstance(obj, dict) and obj.get("type") == "session_info":
+                    raw = str(obj.get("name") or "").strip()
+                    name = raw or None
     except OSError:
         return None
     return name
+
+
+def append_session_info(path: str, new_name: str) -> bool:
+    """往会话文件尾部追加一条 session_info（等价原生 appendSessionInfo，
+    让已停会话的 pi -r 选择器也立刻显示新名；只用于非运行中会话，活会话
+    由 pi 自己经 set_session_name 落盘）。返回是否成功。"""
+    try:
+        last_id: str | None = None
+        ends_nl = True
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                ends_nl = line.endswith("\n")
+                if "\"id\"" not in line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(obj, dict) and isinstance(obj.get("id"), str):
+                    last_id = obj["id"]
+        entry = {
+            "type": "session_info",
+            "id": os.urandom(4).hex(),
+            "parentId": last_id,
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()),
+            "name": new_name,
+        }
+        with open(path, "a", encoding="utf-8") as f:
+            if not ends_nl:
+                f.write("\n")
+            f.write(json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        return True
+    except OSError:
+        return False
+
+
+def sync_session_file_name(e: dict[str, Any], new_name: str) -> str | None:
+    """把已停会话的新名字写进其会话文件（返回路径；找不到文件返回 None）。
+    优先 entry.sessionPath；否则按 currentSessionId / sessionId 找。"""
+    candidates: list[str] = []
+    p0 = e.get("sessionPath")
+    if p0 and os.path.exists(p0):
+        candidates.append(p0)
+    for sid in (e.get("currentSessionId"), e.get("sessionId")):
+        if not sid:
+            continue
+        p = find_session_file_by_sid(str(sid), e.get("cwd") or os.getcwd(), e.get("sessionDir"))
+        if p and p not in candidates:
+            candidates.append(p)
+    for p in candidates:
+        if append_session_info(p, new_name):
+            return p
+    return None
 
 
 def sid_of_filename(fn: str) -> str | None:
@@ -842,14 +902,12 @@ def slugify(text: str) -> str:
 def default_name(task: str, cwd: str | None = None) -> str:
     """占位名（nameSource=auto）：首轮 agent_settled 后由会话内扩展做一次
     模型侧调总结改名（pibg rename --auto），这里只负责「起名前的那几秒」
-    别太难看。有任务 → 任务首行前 20 字符；无任务（wrapper 裸起）→ cwd
-    目录名（与旧默认一致，重名问题由模型接管后清零）。"""
+    别太难看。有任务 → 任务首行前 20 字符；无任务（wrapper 裸起）→
+    「新会话」（不再用 cwd 目录名：/root 会显示成一堆纯路径名 root，2026-12-18 用户定）。"""
     head = " ".join(w for w in task.split() if not w.startswith("-"))[:20].strip()
     if head:
         return head
-    if cwd:
-        return os.path.basename(cwd.rstrip("/")) or "pi"
-    return "pi"
+    return "新会话"
 
 
 def cmd_new(rest: list[str]) -> None:
@@ -1283,8 +1341,20 @@ def cmd_rename(rest: list[str]) -> None:
                 c.close()
         except (OSError, ValueError, TimeoutError, ConnectionError) as ex:
             note = f"，pi 显示名同步失败（{ex}；唤醒后自动对齐）"
+        # 活会话的 set_session_name 只写当前会话文件；若 entry 的旧 sessionId
+        # 还有独立会话文件（如切过 session），把旧文件也同步，免得 pi -r 里
+        # 仍留着旧占位名（如 root）。
+        cur = e.get("currentSessionId")
+        if cur and cur != e.get("sessionId"):
+            old_p = find_session_file_by_sid(str(e["sessionId"]), e.get("cwd") or os.getcwd(), e.get("sessionDir"))
+            cur_p = find_session_file_by_sid(str(cur), e.get("cwd") or os.getcwd(), e.get("sessionDir"))
+            if old_p and old_p != cur_p and append_session_info(old_p, new_name):
+                note += "（旧会话文件也已同步）"
     else:
-        note = "（非运行中：唤醒时经 -n 自动对齐）"
+        # 已停会话：同步写进会话文件（pi -r 原生选择器读 session_info），
+        # 免得改完登记表了 pi -r 还显示旧占位名（如 "root"）。
+        sp = sync_session_file_name(e, new_name)
+        note = f"（非运行中：已写入会话文件 {os.path.basename(sp)}，pi -r 同步显示新名）" if sp else "（非运行中，未找到会话文件：唤醒时经 -n 对齐）"
     print(f"已重命名 \"{old_name}\" -> \"{new_name}\"（session={sid}）{note}")
 
 
