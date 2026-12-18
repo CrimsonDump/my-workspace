@@ -76,6 +76,7 @@ python3 run_parity.py --keep         # 保留上次目录（调试用）
 | a12-header | 扩展 setHeader（自定义 header） | 挂载/卸载 notify 双向（可见性受 transcript 滚动影响，附加记录） |
 | a12-settext | 扩展 setEditorText | `FX-EDITORTEXT` 预填 |
 | b15-hostfx | host 侧 UI 转发（layer-2） | 模型调 fx_ui → `fx-host-notify-可见`（relay 渲染）+ `fx-host-notify=shown`（工具结果） |
+| b16-disconnect | 断连兜底（2026-12-18 修复验收） | broker SIGTERM → `与会话的连接已断开` 可见 + 客户端退出码 1 + **无 Node fatal dump**（修复前：exit 劫持把 exit(1) 变 rejection 抛回，pi 的 main 不接 → 崩栈，用户三连崩；触发源追查见设计稿四次交付） |
 
 ### arm-C 基线 case（2026-12-17 二次交付，agents-view 直构路径）
 

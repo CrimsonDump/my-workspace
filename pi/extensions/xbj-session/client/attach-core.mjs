@@ -17,10 +17,25 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
+import fs from "node:fs";
 import { pathToFileURL } from "node:url";
 
 const HOME = os.homedir();
 process.env.PI_OFFLINE ||= "1";
+
+// 断连取证（2026-12-18）：takeover 客户端三次「与会话的连接已断开」崩溃
+// 时 broker 全程活着且无 drop 记录，客户端 socket 的 close 来源不明（对端
+// FIN vs 本地 destroy）。RpcConnection 把 socket 生命周期事件逐行记到
+// broker 目录（attach-forensics-<pid>.log），下次发生时对照两端日志即可
+// 定位触发端。低频事件（connect/end/error/close 每连接最多各一次），
+// 同步 append 无性能顾虑；写不进去静默（取证不能影响主流程）。
+function forensic(tag, extra = "") {
+	try {
+		const dir = process.env.XBJ_SESSION_BROKER_DIR || path.join(HOME, ".pi", "agent", "xbj-session");
+		const line = `[${new Date().toISOString()}] pid=${process.pid} ${tag}${extra ? " " + extra : ""}\n`;
+		fs.appendFileSync(path.join(dir, `attach-forensics-${process.pid}.log`), line);
+	} catch {}
+}
 
 export const SDK_PATH =
 	process.env.XBJ_SESSION_PI_SDK ||
@@ -44,12 +59,15 @@ export class RpcConnection {
 			const timer = setTimeout(() => reject(new Error(`连接 ${this.socketPath} 超时`)), timeoutMs);
 			this.sock = net.createConnection(this.socketPath, () => {
 				clearTimeout(timer);
+				forensic("sock-connect", this.socketPath);
 				resolve();
 			});
+			this.sock.on("end", () => forensic("sock-end", "对端 FIN（broker 侧关了它的端）"));
 			this.sock.on("data", (chunk) => this._onData(chunk));
 			this.sock.on("error", (err) => {
 				if (this.closed) return;
 				this.closed = true;
+				forensic("sock-error", `${err?.code || ""} ${err?.message || err}`);
 				clearTimeout(timer);
 				for (const p of this.pending.values()) {
 					clearTimeout(p.timer);
@@ -59,7 +77,8 @@ export class RpcConnection {
 				reject?.(err);
 				this.closeHandler?.(err);
 			});
-			this.sock.on("close", () => {
+			this.sock.on("close", (hadError) => {
+				forensic("sock-close", `hadError=${hadError} localClosed=${this.closed}`);
 				if (this.closed) return;
 				this.closed = true;
 				for (const p of this.pending.values()) {
@@ -130,6 +149,9 @@ export class RpcConnection {
 	close() {
 		if (this.closed) return;
 		this.closed = true;
+		// 取证：谁调的 close（exitGuard / dispose / ……），取栈顶几帧
+		const stack = (new Error().stack || "").split("\n").slice(2, 6).join(" <- ");
+		forensic("rpc-close-local", stack);
 		try {
 			this.sock.end();
 			this.sock.destroy();

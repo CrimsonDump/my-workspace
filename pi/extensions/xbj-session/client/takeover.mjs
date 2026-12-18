@@ -80,9 +80,19 @@ export async function installClientTakeover(opts = {}) {
 			console.error("takeover: 接管失败:", e?.stack || e);
 			process.exit(1);
 		}
-		// exit 劫持（attach.mjs attach() 同款）：IM 的 shutdown 以 exit(0) 收尾、
-		// run() 是 while(true)。劫持期间 exit(0) = 会话正常退出（settled），
-		// 非 0 = 出错抛回。run() 正常返回也按 settled 兜底。
+		// exit 劫持：IM 的 shutdown 以 exit(code) 收尾、run() 是 while(true)，
+		// 劫持期间一切 exit 只结算（settled），收尾统一回到这里：
+		//   exit(0)    = 会话正常结束 → 恢复 exit、清连接、转 agents 视图；
+		//   exit(非 0) = 出错路径（断连兜底 closeHandler / IM 的 uncaughtCrash
+		//               → exit(1) / run() 自身 reject）→ 恢复 exit、清连接、
+		//               真 exit(code)。
+		// 关键红线：结算**绝不 reject 出去**。pi 的 cli.js 调 main() 是裸调用
+		// （cli.js 尾部 main(argv)，无 .catch），任何从 run() 逃逸的 rejection
+		// 都无人接；而断连 / uncaughtCrash 路径又都先调过 IM.stop()——它内部
+		// unregisterSignalHandlers 把 pi 的 uncaughtException 处理器摘了——
+		// 逃逸的 rejection 只会变成 Node 的 fatal dump（2026-12-18 用户实测
+		// 三连崩：「Error: pi 以退出码 1 退出 … Node.js v24.18.0」，pty 复现
+		// byte 级一致，repro_disconnect.py）。
 		const settled = { done: false };
 		let settle;
 		const done = new Promise((r) => (settle = r));
@@ -90,24 +100,44 @@ export async function installClientTakeover(opts = {}) {
 		process.exit = (code) => {
 			if (settled.done) return;
 			settled.done = true;
-			const c = code === undefined ? 0 : code;
-			settle(c === 0 ? { code: 0 } : Promise.reject(new Error(`pi 以退出码 ${c} 退出`)));
+			settle({ code: code === undefined ? 0 : code });
+		};
+		let cleaned = false;
+		const cleanup = () => {
+			if (cleaned) return;
+			cleaned = true;
+			exitGuard?.();
 		};
 		try {
 			void origRun.apply(this, args).then(
 				() => !settled.done && settle({ code: 0 }),
-				(e) => !settled.done && settle(Promise.reject(e)),
+				(e) => !settled.done && settle({ code: 1, error: e }),
 			);
 			const result = await done;
 			// 会话退出已收尾：恢复 process.exit（否则视图的 finishExit 被劫持吞
 			// 掉，agents 视图的 q 退不了进程），清理连接，然后转视图（挂住）。
 			process.exit = origExit;
-			exitGuard?.();
-			await enterAgentsView();
+			cleanup();
+			if (result.code !== 0) {
+				// 非 0：真退（调用方 / pibg 看到退出码）。消息由触发方打印过了
+				// （closeHandler 的断连行 / IM uncaughtCrash 的崩溃报告）；只有
+				// run() 自身的 rejection 还没人报，这里补上。
+				if (result.error !== undefined) {
+					console.error("takeover: pi 客户端运行出错:", result.error?.stack || result.error);
+				}
+				process.exit(result.code);
+			}
+			try {
+				await enterAgentsView();
+			} catch (e) {
+				// 转视图失败也不能让 rejection 逃逸（同上红线）：报错真退
+				console.error("takeover: 进 agents 视图失败:", e?.stack || e);
+				process.exit(1);
+			}
 			return result;
 		} finally {
 			process.exit = origExit;
-			exitGuard?.();
+			cleanup();
 		}
 	};
 }
@@ -253,7 +283,10 @@ async function takeover(im, sdk, opts) {
 		}
 	}
 
-	// 9) 断连兜底：broker 死了 = 会话停了——恢复终端、报错退出（不静默挂死）
+	// 9) 断连兜底：broker 死了 = 会话停了——恢复终端、报错退出（不静默挂死）。
+	//    exit(1) 走劫持位，由 installClientTakeover 的包装器统一真退（2026-
+	//    12-18 修复：此前包装器把它变成 rejection 抛回，而 pi 的 main 不接
+	//    rejection，变成 Node fatal dump 崩给用户看）。
 	rpc.closeHandler = () => {
 		try {
 			im["stop"]?.();

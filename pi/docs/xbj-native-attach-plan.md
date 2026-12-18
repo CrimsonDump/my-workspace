@@ -274,3 +274,51 @@ Ctrl+X 强停、q/Esc <300ms（键所有权状态机原样）、PI_OFFLINE 空�
   断中段文本；重进实际只渲染尾部，旧断言一直在假通过）与 b9 的 ← 重试。
 - 真 pi 冒烟 1 条 模型服务（隔离目录）：agents-view→Enter→/seen viewer+请求号+
   消息 tab 真实内容 + ←回列表 + q 退全通。
+
+### 四次交付（2026-12-18，修 takeover 断连兜底的 Node fatal dump）
+
+用户实测三连崩（others 会话，14:30:05 / 14:34:23 / 14:38:04，broker 全程
+活着）：attach 客户端突然打出
+
+```
+takeover: 与会话的连接已断开（会话被停止或 broker 退出）。
+Error: pi 以退出码 1 退出
+    at process.exit (takeover.mjs)  at rpc.closeHandler …
+Node.js v24.18.0
+```
+
+pty 复现 byte 级一致（broker SIGTERM 即可触发，parity/repro_disconnect.py）。
+根因链（三层叠加，全在 takeover 的 exit 劫持）：
+
+1. 断连 closeHandler 兜底调 `process.exit(1)`——但那是**劫持位**，劫持把
+   非 0 码结算成 `settle(Promise.reject(...))` 想抛回调用方；
+2. 调用方是 pi 的 `main()`，而 cli.js 尾部 `main(argv)` 是裸调用——
+   **没有任何 .catch 接 rejection**（原生 pi 的 run() 从不 reject，没人
+   需要接；劫持凭空造出了第一个 rejection）；
+3. closeHandler 自己先调了 `IM.stop()`，其内部 `unregisterSignalHandlers()`
+   已把 pi 的 uncaughtException 处理器（uncaughtCrash）摘掉——逃逸的
+   rejection 无人接也无人兜，直接变 Node 的 fatal dump。
+
+同样的链路还会咬 uncaughtCrash 自身（任何未捕获异常 → 报告 → 劫持位
+exit(1) → rejection 逃逸 → dump），一并有份。
+
+修法（takeover.mjs 的 exit 契约重写，**结算绝不 reject**）：
+
+- 劫持位 `exit(code)` 一律 `settle({ code })`；包装器统一收尾：恢复真
+  exit → 清连接（幂等 one-shot）→ `code===0` 进 agents 视图（原路径），
+  `code!==0` 补印未报过的错误后**真 exit(code)**；
+- run() 自身 reject / 进视图失败同样兜住（打印 + 真 exit），rejection
+  一律不逃逸出 `IM.prototype.run`；
+- closeHandler 行为不变（恢复终端 → 一行消息 → exit(1)），只是现在真的
+  会干净退出（pibg/终端看到退出码 1，无栈）。
+
+验收：
+
+- parity 新增 **b16-disconnect**（arm-B，broker SIGTERM → 断连消息可见 +
+  退出码 1 + 无 Node dump），全量 arm-B 20/20 绿；
+- 触发源追查：三次崩溃时 broker 均无 drop 记录、pi 宿主存活（一次流式、
+  一次空闲旁观），客户端 socket `close` 事件来源未定（对端 FIN vs 本地
+  destroy）。attach-core.mjs 加了**断连取证**：RpcConnection 把
+  sock-end/error/close 与本端 close() 调用栈记到
+  `$XBJ_SESSION_BROKER_DIR/attach-forensics-<pid>.log`，下次发生对照两
+  端日志即可定位（监控挂件 parity/monitor-attach.mjs 可常驻对照）。

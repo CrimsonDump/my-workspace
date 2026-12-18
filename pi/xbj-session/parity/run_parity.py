@@ -625,6 +625,49 @@ def run_arm_b(agent, broker, wd, logs, res: Results, only=None):
     finally:
         s.close()
 
+    # b16 断连兜底（2026-12-18 修复验收）：broker 被停时 takeover 客户端必须
+    # 干净退 1（一行断连消息，无 Node fatal dump）。修复前：exit 劫持把
+    # closeHandler 的 exit(1) 变成 rejection 抛回，而 pi 的 cli.js 调 main()
+    # 不接 rejection，IM.stop 又已摘掉 uncaughtException 处理器 → Node 崩
+    # dump（用户实测三连崩，repro_disconnect.py 可直演）。单独开会话：
+    # 杀 broker 是破坏性操作，不碰主流程的 parity-b。
+    if want("b16-disconnect"):
+        r16 = run([PIBG, "new", "--brief", "--name", "parity-b16", "--cwd", wd, "--", "你好"],
+                  env=env, cwd=wd, check=False)
+        if r16.returncode != 0:
+            res.check("b16-disconnect", False, f"pibg new parity-b16 失败: {r16.stderr.strip()[:120]}")
+        else:
+            s16 = PtySession([PIBG, "attach", "parity-b16"], cwd=wd, env=env,
+                             name="armB-b16", log_path=os.path.join(logs, "armB-b16.ansi"))
+            try:
+                ok_ready = s16.wait_for("← agents", timeout=90) and s16.wait_for("收到", timeout=60)
+                if not ok_ready:
+                    res.check("b16-disconnect", False, "attach TUI 未就绪")
+                else:
+                    reg = json.load(open(os.path.join(broker, "registry.json")))
+                    e16 = next(x for x in reg if x.get("name") == "parity-b16")
+                    os.kill(e16["brokerPid"], signal.SIGTERM)
+                    ok_msg = s16.wait_for("与会话的连接已断开", timeout=15)
+                    # 退出码：自己 waitpid（PtySession.exited 会抢先回收）
+                    code = None
+                    deadline = time.time() + 10
+                    while time.time() < deadline:
+                        try:
+                            rp, status = os.waitpid(s16.pid, os.WNOHANG)
+                            if rp == s16.pid:
+                                code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else -os.WTERMSIG(status)
+                                break
+                        except ChildProcessError:
+                            break
+                        time.sleep(0.1)
+                    vis = s16.snapshot()
+                    tail = vis[-800:]
+                    no_dump = "Node.js v" not in tail and "pi 以退出码" not in tail
+                    res.check("b16-disconnect", ok_msg and code == 1 and no_dump,
+                              f"断连消息={ok_msg} 退出码={code} 无崩溃dump={no_dump}")
+            finally:
+                s16.close()
+
     # 收尾：停会话（幂等）
     run([PIBG, "stop", name], env=env, cwd=wd, check=False, timeout=30)
 
