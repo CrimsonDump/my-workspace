@@ -38,7 +38,7 @@ import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { attach, preload } from "../extensions/xbj-session/client/attach.mjs";
 
-// PI_OFFLINE：134 无外网出口，IM.run() 里 fire-and-forget 的版本检查 / 模型
+// PI_OFFLINE：无外网出口的机器上，IM.run() 里 fire-and-forget 的版本检查 / 模型
 // 目录刷新 / 包更新检查的 fetch 会挂死（glibc DNS ~20s），挂起的请求还会让
 // node 的原生退出路径同步阻塞 ~20s（实测 2026-12-17：进程内进出不受影响，
 // 但本进程 q 退出会被拖住）。关掉它们换即时进出；已显式设置时尊重——但

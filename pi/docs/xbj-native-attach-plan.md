@@ -287,7 +287,7 @@ Error: pi 以退出码 1 退出
 Node.js v24.18.0
 ```
 
-pty 复现 byte 级一致（broker SIGTERM 即可触发，parity/repro_disconnect.py）。
+pty 复现 byte 级一致（broker SIGTERM 即可触发）。
 根因链（三层叠加，全在 takeover 的 exit 劫持）：
 
 1. 断连 closeHandler 兜底调 `process.exit(1)`——但那是**劫持位**，劫持把

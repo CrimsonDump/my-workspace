@@ -1,15 +1,13 @@
-# xbj-session（施工第 5 步：原生选项全兼容；原名 pi-bg）
+# xbj-session（后台 pi 会话：broker 托管 + 完全体 attach；原名 pi-bg）
 
 设计定稿见 `pi/docs/xbj-session-design.md`（含命名决定与四项修订）。本包实现其中
 「施工顺序」第 1 步（bg-broker + registry + pibg socket 传输）、第 2 步（扩展四
 工具 + zpi 退役 + 安装收口）、第 3 步（`pi --attach` 完全体客户端）、第 4 步
-（`pi` wrapper 默认化 + pi-bgd 中央协调器 + registry flock）与第 5 步（交互续会话
+（`pi` wrapper 默认化 + pi-bgd 中央协调器 + registry flock）、第 5 步（交互续会话
 `-c/--continue`/`--session-id` 也走托管 + `pibg adopt`/`continue` + 前台占用
-检测）；第 1 步报告成文
-时包名还叫 pi-bg（`pi/docs/pi-bg-step1-report.md`，保留原名），本包更名后 env
-前缀 `PI_BG_*` → `XBJ_SESSION_*`、默认目录 `~/.pi/agent/bg` →
-`~/.pi/agent/xbj-session`。第 3 步方案定量见 `pi/docs/xbj-session-step3-plan.md`，
-各步报告见 `pi/docs/xbj-session-step{1,2,3,4}-report.md`（第 1 步为 pi-bg-step1）。
+检测）与第 6 步（组合形状与 flag 转发全托管）；第 1 步成文时包名还叫 pi-bg，
+本包更名后 env 前缀 `PI_BG_*` → `XBJ_SESSION_*`、默认目录
+`~/.pi/agent/bg` → `~/.pi/agent/xbj-session`。
 
 ```
 会话进程: pi --mode rpc --session-id <sid>（无头常驻，无 tty）
@@ -217,32 +215,30 @@ install.sh 的 xbj-session 段落：config 模板首装写入；`pibg` **软链*
 `~/.local/bin/pi`（原启动器备份 `pi.fg-legacy`，已存在不覆盖）；pi-bgd
 的 cron 保活行（每分钟，flock 单例，幂等不重复加）。**pibg 与 wrapper
 必须同为 socket 版**：旧 zellij 托管 wrapper + 新 pibg 混装会在交互启动
-路径上挂掉（第 1 步报告的未决问题 1，第 2 步收口）。zpi 扩展已归档
+路径上挂掉（第 1 步踩过、第 2 步收口）。zpi 扩展已归档
 （`pi/extensions/zpi/index.ts.retired`，pi 不再加载）。
 
 ## 测试证据
 
 - 第 1 步（2026-12-16，成文时包名 pi-bg，行为同现版）：干跑（fake pi，0 模型
   调用，`/tmp/pibg-dry/run-test.sh`）与真跑（真 pi + 真 模型服务 3 次「只回复两个
-  字」，`/tmp/pibg-real-160807/`）全过，详见 `pi/docs/pi-bg-step1-report.md`。
+  字」，`/tmp/pibg-real-160807/`）全过。
 - 第 2 步（2026-12-16）：隔离目录（`XBJ_SESSION_BROKER_DIR` +
   `PI_CODING_AGENT_DIR` 临时 agent 目录）跑通四工具闭环 open→send_msg→list→
   close（fake-pi 干跑全语义 + 真 pi 2 条「只回复两个字」级调用），真
-  `~/.pi/agent/xbj-session` 与旧 zpi registry 全程未动；证据目录与逐项结果见
-  `pi/docs/xbj-session-step2-report.md`。
+  `~/.pi/agent/xbj-session` 与旧 zpi registry 全程未动。
 - 第 3 步（2026-12-16）：T0 干跑（假 broker + pty 驱动真 TUI，0 模型调用，
   `/tmp/xbjs-t0/`：启动→发消息→流式重建回复可见×2→/name 映射→Ctrl+C×2
   退出，退出后假 broker 仍活）+ T3 真跑（隔离 broker 目录 + 真 pi rpc 会话 +
   真 模型服务 2 条「只回复两个字」，`/tmp/xbjs-t3/`：attach 发消息回复可见→退出
   后 pibg send 会话照跑（被动 recorder 全程录到事件流）→再 attach 历史两轮
   可见→`~/.local/bin/pi --attach` 全链路同验）；真 `~/.pi/agent/xbj-session/`
-  全程只有 config.json。逐项证据见 `pi/docs/xbj-session-step3-report.md`。
+  全程只有 config.json。
 - 第 4 步（2026-12-17）：T4 干跑（fake pi，0 模型调用：wrapper 裸交互全链
   spawn→attach→初始消息→退出、透传矩阵、pi-bgd 对账/idle/孤儿清扫/单例、
   send --wait 超时与回复、/export jsonl、flock 并发）+ T4 真跑（真 pi + 真
   模型服务 2 条「只回复两个字」：裸 `pi "…"` pty 全链→退出→pi-bgd idle 停止→
-  send --wait 唤醒带回回复）；证据目录 `/tmp/xbjs-t4/`，逐项结果见
-  `pi/docs/xbj-session-step4-report.md`。
+  send --wait 唤醒带回回复）；证据目录 `/tmp/xbjs-t4/`。
 - 第 5 步（2026-12-17）：干跑矩阵 11 项（透传回归：子命令/逃生口/组合形状
   `pi -c --version` 等/缺值报错/非 tty 与原生行为逐字节一致/隔离目录零污染）
   + 真跑（真 pi 恰 2 条「只回复两个字」造两个前台会话，之后全程 0 调用）：
@@ -251,8 +247,7 @@ install.sh 的 xbj-session 段落：config 模板首装写入；`pibg` **软链*
   stop 后 `pi -c`→唤醒（新 brokerPid）；`pi --session-id X` 同验；
   前台占用拒绝（挂一个透传的前台 pi 后 `pibg continue` 报 pid 拒绝）；
   `pibg adopt`→`pibg send` 唤醒→attach（第二会话历史完整）；
-  重复 adopt 幂等；`pi -r` 透传选择器 + 退出指路。证据目录 `/tmp/xbjs-t5/`，
-  逐项结果见 `pi/docs/xbj-session-step5-report.md`。
+  重复 adopt 幂等；`pi -r` 透传选择器 + 退出指路。证据目录 `/tmp/xbjs-t5/`。
 - 第 6 步（2026-12-17 晚，组合形状）：T1 路由矩阵 51 项（fake pibg +
   fake 真pi：纯/组合形状、`--` 语义、透传白名单、逃生口/托管内/非 tty、
   75 回退协议含「回退拿原始 argv 而非 pibg argv」）+ T2 转发链路 18 项
@@ -326,10 +321,11 @@ broker 重启 pi 用同一 argv、后续 `pi attach` / `pibg send` 唤醒沿用�
   当前 cwd 新建同 id 会话；托管版找到全局唯一匹配时 adopt 它（cwd=会话
   自己的 cwd）——避免产生两份同 id 会话，属有意偏离原生，见设计文档第
   5 步。
-- **agents-view 的 attach 退出与按键竞争**（xbj-fast2 任务在改）：spawnSync
-  attach-client 期间 agents-view 的 stdin 监听还挂着，偶发按键被两边抢；
-  Enter 进入已停会话若 attach 冷启动慢，Ctrl+C 窗口可能错过。功能链路
-  （唤醒 + 历史）不受影响。
+- **agents-view 的 attach 退出与按键竞争**（已处理）：attach 前预装 stdin 监听
+  + 键所有权状态机（attach 期间暂存按键、正常退出后进程内转本视图，与
+  enterSession 同一条状态机路径，见 agents-view.mjs 头注释的 stdin 契约——
+  监听器全程不摘不挂）；spawnSync attach-client 期间偶发按键被两边抢的问题
+  由此收敛。功能链路（唤醒 + 历史）不受影响。
 
 - 广播无回放：attach 客户端取历史走 get_messages/get_entries 初始拉取，中途
   attach 错过 message_start 时该条流式增量丢弃、等 message_end 终态（T3 已验
